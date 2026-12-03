@@ -35,6 +35,13 @@ fi
 
 SRC="source $WORKSPACE/devel/setup.bash"
 
+# ---------- 加载本机凭据（config/local.env 不入库） ----------
+if [ -f "$WORKSPACE/config/local.env" ]; then
+  # shellcheck disable=SC1090
+  . "$WORKSPACE/config/local.env"
+  echo "已加载凭据: $WORKSPACE/config/local.env"
+fi
+
 # ---------- 启动前自检（只告警，不阻塞） ----------
 for dev in /dev/abot /dev/rplidar /dev/video0; do
   [ -e "$dev" ] || echo "[警告] 设备不存在: $dev（底盘/雷达/相机会启动失败）"

@@ -24,8 +24,9 @@ output.mp3
 *.log
 
 # ===== 密钥（禁止提交）=====
-src/abot_vlm/scripts/API_KEY.local.py
+src/abot_vlm/scripts/API_KEY_local.py
 .env
+config/local.env
 
 # ===== 版权字体（体积大且不可再分发，需自行准备）=====
 src/ocr_detect/ChineseFonts/*.ttf
