@@ -14,6 +14,8 @@ Author:Zachary
   * 所有开环位移动作统一走 _drive_for()，无论正常结束还是异常中断都会发零速，
     避免残留 linear.x/linear.y 让底盘继续行驶。
   * 每次启动重置 clue / task_numbers，重复触发不会沿用上次线索。
+  * 需要绕行的路段走 TRANSIT 表的中转点（goto_via），每段单独计时；
+    中转点失败只回落到直连目标点，不会因此跳过后续检测点。
   * 视觉服务返回 success=False（采集失败/云端失败）时按"无线索"处理并记录原因。
 '''
 import actionlib
@@ -62,6 +64,36 @@ GOALS = [
     [1.5, 3.03, 225.0],     # 17 备用点
 ]
 
+# ==================== 中转点（分段绕行） ====================
+# 用途：把"大角度起步 + 长距离绕行"拆成几段短距离直行，避免 DWA 在窄处
+#       找不到可行起步轨迹、move_base 反复原地旋转恢复。
+#
+# 键 = 目标点在 GOALS 里的下标；值 = 先依次到达的中转点 [x, y, yaw(度)]，
+#       最后再走目标点本身。不在表里的目标点仍然直连。
+#
+# 下表针对 goals[10] 检测点4 -> goals[11] 检测点3：
+#   * 起点朝 180°，而两点直连方向约 39°，直连在 (0.88, 2.24) 被中央挡板挡住
+#     （route_check.py 实测最小余隙 0.000m）；
+#   * 首段先向南退半步（0.30, 1.30），把起步转向从 141° 降到 90°；
+#   * 之后沿南侧通道东行、再北上东侧通道，全程最小余隙 0.24m（> 车体外接
+#     半径 0.234m），五段中转均为 0.3~1.6m 的短直行，合计约 5.1m。
+#
+# 复核命令（两份地图都查一遍）：
+#   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 --emit
+#   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 \
+#           --map src/robot_slam/maps/my_map2.yaml
+# 场地若确认无中央挡板（my_map2 已擦除），这条绕行是多余的，可临时关掉：
+#   python3 LZR_run.py _enable_transit:=false
+TRANSIT = {
+    11: [
+        [0.30, 1.30, -90.0],    # 起步点：先向南半步，留出转向余地
+        [0.76, 0.84, 0.0],      # 绕过中央挡板南端
+        [2.24, 0.84, 0.0],      # 沿南侧通道东行
+        [2.38, 1.12, 90.0],     # 拐进东侧通道
+        [2.38, 2.70, 90.0],     # 东通道北口，留出右转余量
+    ],
+}
+
 
 class NavigationDemo(object):
     def __init__(self):
@@ -73,6 +105,10 @@ class NavigationDemo(object):
         # 单段导航超时；实车若"能持续沿有效路径前进但 35s 不够"，
         # 用 python3 LZR_run.py _goal_timeout:=55.0 覆盖即可，不必改代码
         self.goal_timeout = rospy.get_param('~goal_timeout', 35.0)
+        # 中转点绕行：见 TRANSIT 表。关闭后所有目标点恢复直连。
+        self.enable_transit = rospy.get_param('~enable_transit', True)
+        # 每个中转点单独计时，短段不需要 35s
+        self.transit_timeout = rospy.get_param('~transit_timeout', 25.0)
 
         self.move_base = actionlib.SimpleActionClient('move_base', MoveBaseAction)
         if not self.move_base.wait_for_server(rospy.Duration(60)):
@@ -189,9 +225,10 @@ class NavigationDemo(object):
         pass
 
     # ------------------- 导航到目标点 -------------------
-    def goto(self, p):
+    def goto(self, p, timeout=None):
         """导航到 [x, y, yaw]；成功返回 True，超时/失败/取消返回 False。"""
-        rospy.loginfo('[Navi] 前往目标点: %s', p)
+        timeout = self.goal_timeout if timeout is None else timeout
+        rospy.loginfo('[Navi] 前往目标点: %s（超时 %.0fs）', p, timeout)
         goal = MoveBaseGoal()
         goal.target_pose.header.frame_id = 'map'
         goal.target_pose.header.stamp = rospy.Time.now()
@@ -207,10 +244,10 @@ class NavigationDemo(object):
         self.move_base.send_goal(
             goal, self._done_cb, self._active_cb, self._feedback_cb)
 
-        finished = self.move_base.wait_for_result(rospy.Duration(self.goal_timeout))
+        finished = self.move_base.wait_for_result(rospy.Duration(timeout))
         if not finished:
             self.move_base.cancel_goal()
-            rospy.logwarn('[Navi] 导航超时(%.0fs)，已取消目标: %s', self.goal_timeout, p)
+            rospy.logwarn('[Navi] 导航超时(%.0fs)，已取消目标: %s', timeout, p)
             self.stop_base()
             return False
 
@@ -224,6 +261,24 @@ class NavigationDemo(object):
         # 目标已带朝向，move_base 会自己收敛；此处不再额外补转
         return True
 
+    def goto_via(self, index):
+        """先依次走 TRANSIT[index] 的中转点，再走 GOALS[index]。
+
+        中转点失败时不再死磕：记录后直接尝试目标点，让 move_base 自己绕。
+        """
+        if not self.enable_transit or index not in TRANSIT:
+            return self.goto(GOALS[index])
+
+        waypoints = TRANSIT[index]
+        rospy.loginfo('[Navi] goals[%s] 走中转路线，共 %d 段', index, len(waypoints))
+        for i, wp in enumerate(waypoints):
+            rospy.loginfo('[Navi] 中转点 %d/%d: %s', i + 1, len(waypoints), wp)
+            if self.goto(wp, timeout=self.transit_timeout):
+                continue
+            rospy.logwarn('[Navi] 中转点 %s 失败，改为直接尝试目标点', wp)
+            break
+        return self.goto(GOALS[index])
+
     def cancel(self):
         self.move_base.cancel_all_goals()
         self.stop_base()
@@ -233,7 +288,7 @@ class NavigationDemo(object):
     def mission(self, point):
         """导航到检测点并识别线索。成功(含无线索)返回 True，导航失败返回 False。"""
         rospy.loginfo('导航到检测点 → goals[%s] = %s', point, GOALS[point])
-        if not self.goto(GOALS[point]):
+        if not self.goto_via(point):
             rospy.logerr('检测点 goals[%s] 导航失败，跳过识别', point)
             label = POINTS.index(point) + 1 if point in POINTS else point
             self.tts_client('前往第%s个检测点失败' % label)
@@ -274,7 +329,7 @@ class NavigationDemo(object):
             if goal_index is None:
                 rospy.logwarn('任务编号 %s 无效，跳过', task_id)
                 continue
-            if not self.goto(GOALS[goal_index]):
+            if not self.goto_via(goal_index):
                 rospy.logwarn('前往任务点 %d 号失败，跳过', task_id)
                 continue
             arrived += 1
@@ -313,7 +368,7 @@ class NavigationDemo(object):
 
         self.go_to_task_positions()
 
-        if not self.goto(GOALS[15]):
+        if not self.goto_via(15):
             rospy.logerr('前往终点失败，停止任务')
             self.tts_client('前往终点失败')
             self.stop_base()

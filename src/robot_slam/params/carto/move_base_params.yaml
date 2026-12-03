@@ -15,3 +15,14 @@ base_local_planner: "dwa_local_planner/DWAPlannerROS"
 
 base_global_planner: "global_planner/GlobalPlanner"
 
+# ---- 恢复行为 ----
+recovery_behavior_enabled: true
+
+# 原地旋转恢复（rotate_recovery）是否允许伴随清障旋转。
+# 本场地围栏窄，"离开检测点转不出去"时最容易触发它：
+#   * 保持 true：move_base 会原地转一圈并清掉局部代价地图里的动态障碍；
+#   * 需要做对照测试（确认是恢复动作还是 DWA 本身转向失败）时临时改 false，
+#     它只停用这一项恢复，不会替车生成可走的路径。
+# 判据看 /move_base/recovery_status（nav-log 标签页会直接打印 rotate_recovery）。
+clearing_rotation_allowed: true
+

@@ -107,10 +107,12 @@ if [ "$MODE" = "check" ]; then
   start_tab "base"       "sleep 2; $SRC; roslaunch abot_bringup robot_with_imu.launch"
   start_tab "navigation" "sleep 5; $SRC; roslaunch robot_slam navigation.launch $NAV_ARGS"
   start_tab "rviz"       "sleep 7; $SRC; roslaunch robot_slam view_nav.launch"
+  start_tab "nav-log"    "sleep 9; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/nav_log_filter.py"
   start_tab "selfcheck"  "sleep 12; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/check_localization.py; echo; python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py"
   echo "自检模式（不启动任务主控与语音，车不会动）："
   echo "  1) check_localization.py  确认 AMCL 在跑、/initialpose 能被接收、map->odom 未冲突"
   echo "  2) check_map_alignment.py 统计激光与地图墙线的贴合度"
+  echo "  3) nav-log 标签页         看目标耗时、恢复行为(rotate_recovery)、停滞提示"
   echo ""
   echo "在 RViz 用 2D Pose Estimate 设好位姿后，可单独复跑："
   echo "  $SRC"
@@ -127,6 +129,7 @@ start_tab "ar_tag"    "sleep 6; $SRC; roslaunch track_tag ar_track_camera.launch
 start_tab "vlm"       "sleep 7; cd $WORKSPACE/src/abot_vlm/scripts && python3 identify_service.py"
 # navigation 必须在相机/驱动之后启动，AMCL 需要 scan 与 TF 同时就绪
 start_tab "navigation" "sleep 9; $SRC; roslaunch robot_slam navigation.launch $NAV_ARGS"
+start_tab "nav-log"   "sleep 10; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/nav_log_filter.py"
 start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/TTS.py"
 # 任务主控要等 /fruit_detection 与 /tts_service 起来
 # 若某段路"能持续沿有效路径前进但 35s 不够"，在此行末尾加 _goal_timeout:=55.0

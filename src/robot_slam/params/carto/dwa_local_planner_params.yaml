@@ -27,6 +27,9 @@ DWAPlannerROS:
   acc_lim_y: 4.0
 
   xy_goal_tolerance: 0.15
+  # 0.01 rad ≈ 0.6°，到点后要"抠"到极准才结束，容易在目标旁小幅来回修正。
+  # 先保持 0.01；只有确认"已到点、只剩来回摆头"时，才放宽到 0.05（≈2.9°），
+  # 放宽后必须复核检测点的拍照朝向仍能识别。
   yaw_goal_tolerance: 0.01
   latch_xy_goal_tolerance: false
 
