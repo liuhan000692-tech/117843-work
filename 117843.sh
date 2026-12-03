@@ -43,6 +43,25 @@ if [ -f "$WORKSPACE/config/local.env" ]; then
   echo "已加载凭据: $WORKSPACE/config/local.env"
 fi
 
+# ---------- 导航参数：地图与 AMCL 初始位姿 ----------
+# MAP_NAME      : 默认 my_map.yaml（与 LZR_run.py 的目标点坐标配套）
+# INITIAL_POSE  : "x y yaw(度)"，例如 "1.58 0.35 -90"，弧度换算由本脚本完成
+NAV_ARGS="map_name:=${MAP_NAME:-my_map.yaml}"
+echo "地图: ${MAP_NAME:-my_map.yaml}"
+if [ -n "${INITIAL_POSE:-}" ]; then
+  read -r POSE_X POSE_Y POSE_YAW <<< "$INITIAL_POSE"
+  if [ -n "${POSE_X:-}" ] && [ -n "${POSE_Y:-}" ] && [ -n "${POSE_YAW:-}" ]; then
+    POSE_A_RAD=$(awk -v d="$POSE_YAW" 'BEGIN{printf "%.6f", d*3.141592653589793/180}')
+    NAV_ARGS="$NAV_ARGS initial_pose_x:=$POSE_X initial_pose_y:=$POSE_Y initial_pose_a:=$POSE_A_RAD"
+    echo "初始位姿: x=$POSE_X m, y=$POSE_Y m, yaw=$POSE_YAW° (${POSE_A_RAD} rad)"
+  else
+    echo "[警告] INITIAL_POSE 格式应为 \"x y yaw(度)\"，当前值: $INITIAL_POSE"
+  fi
+else
+  echo "[提示] 未设置 INITIAL_POSE，AMCL 将从地图原点那一角起步；"
+  echo "       在 config/local.env 里加 INITIAL_POSE=\"x y yaw(度)\" 即可免去每次手点 2D Pose Estimate"
+fi
+
 # ---------- 启动前自检（只告警，不阻塞） ----------
 for dev in /dev/abot /dev/rplidar /dev/video0; do
   [ -e "$dev" ] || echo "[警告] 设备不存在: $dev（底盘/雷达/相机会启动失败）"
@@ -86,7 +105,7 @@ if [ "$MODE" = "check" ]; then
   # ---------------- 定位自检模式 ----------------
   # 只起底盘、已知地图导航与 RViz，不启动任务主控/语音，避免自检时车动起来。
   start_tab "base"       "sleep 2; $SRC; roslaunch abot_bringup robot_with_imu.launch"
-  start_tab "navigation" "sleep 5; $SRC; roslaunch robot_slam navigation.launch"
+  start_tab "navigation" "sleep 5; $SRC; roslaunch robot_slam navigation.launch $NAV_ARGS"
   start_tab "rviz"       "sleep 7; $SRC; roslaunch robot_slam view_nav.launch"
   start_tab "selfcheck"  "sleep 12; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/check_localization.py; echo; python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py"
   echo "自检模式（不启动任务主控与语音，车不会动）："
@@ -107,7 +126,7 @@ start_tab "usb_cam"   "sleep 5; $SRC; roslaunch track_tag usb_cam_with_calibrati
 start_tab "ar_tag"    "sleep 6; $SRC; roslaunch track_tag ar_track_camera.launch"
 start_tab "vlm"       "sleep 7; cd $WORKSPACE/src/abot_vlm/scripts && python3 identify_service.py"
 # navigation 必须在相机/驱动之后启动，AMCL 需要 scan 与 TF 同时就绪
-start_tab "navigation" "sleep 9; $SRC; roslaunch robot_slam navigation.launch"
+start_tab "navigation" "sleep 9; $SRC; roslaunch robot_slam navigation.launch $NAV_ARGS"
 start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/TTS.py"
 # 任务主控要等 /fruit_detection 与 /tts_service 起来
 start_tab "mission"   "sleep 12; $SRC; python3 $WORKSPACE/LZR_run.py"

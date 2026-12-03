@@ -1,12 +1,30 @@
 <launch>
   <param name="use_sim_time" value="false" />
 
-  <arg name="map_name" default="my_lab.yaml" />
+  <!-- 地图选择：
+       与 LZR_run.py 里 18 个目标点坐标配套的是 my_map.yaml
+       （可通行区 x[-0.50,3.42] y[-0.28,3.68]，目标点 18/18 落在图内）。
+       my_lab.yaml 是同一房间的另一个版本，可通行区在负 y 区间
+       y[-3.54,0.36]，用它会让全部目标点落到地图外，车直接开出围栏。
+       如确实要用别的图：roslaunch robot_slam navigation.launch map_name:=my_lab.yaml -->
+  <arg name="map_name" default="my_map.yaml" />
+
+  <!-- 启动即定位：AMCL 的初始位姿，单位为弧度。
+       默认 0 0 0 等于 AMCL 原生行为（车被放在地图原点那一角）。
+       推荐在 config/local.env 里写 INITIAL_POSE="x y yaw(度)"，
+       由 ./117843.sh nav 自动换算并传入。 -->
+  <arg name="initial_pose_x" default="0.0" />
+  <arg name="initial_pose_y" default="0.0" />
+  <arg name="initial_pose_a" default="0.0" />
 
   <node name="map_server" pkg="map_server" type="map_server" args="$(find robot_slam)/maps/$(arg map_name)"/>
 
   <include file="$(find robot_slam)/launch/include/move_base.launch.xml" />
 
-  <include file="$(find robot_slam)/launch/include/amcl.launch.xml" />
-  
+  <include file="$(find robot_slam)/launch/include/amcl.launch.xml">
+    <arg name="initial_pose_x" value="$(arg initial_pose_x)" />
+    <arg name="initial_pose_y" value="$(arg initial_pose_y)" />
+    <arg name="initial_pose_a" value="$(arg initial_pose_a)" />
+  </include>
+
 </launch>
