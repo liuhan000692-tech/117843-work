@@ -17,9 +17,14 @@ import json
 import openai
 from openai import OpenAI
 import base64
+import os
 import sys
 import numpy as np
 from std_msgs.msg import String
+
+# 包内临时目录：<pkg>/scripts/../
+PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEMP_DIR = os.path.join(PKG_DIR, 'temp')
 def imgmsg_to_cv2(img_msg):
     dtype = np.dtype("uint8")  # Hardcode to 8 bits...
     dtype = dtype.newbyteorder('>' if img_msg.is_bigendian else '<')
@@ -63,7 +68,8 @@ def top_view_shot(image_msg):
     if im_flag == 1:
         # 保存图像
         rospy.loginfo('保存至temp/vl_now.jpg')
-        cv2.imwrite('/home/abot/demo/src/abot_vlm/temp/vl_now.jpg', img_bgr)
+        os.makedirs(TEMP_DIR, exist_ok=True)
+        cv2.imwrite(os.path.join(TEMP_DIR, 'vl_now.jpg'), img_bgr)
         # 将im_flag重置为255
         rospy.set_param('/im_flag', 255)
         # # 屏幕上展示图像
@@ -73,7 +79,7 @@ def top_view_shot(image_msg):
         # 调用视觉大模型API
         #yi_vision_api()
         result_str = doubao_vision_api()
-def doubao_vision_api(PROMPT='图片中有一个计算式，请计算一下结果并输出，例如：图中内容为1+1=，你输出为2。图中的内容为2+2=，你输出4。注意，你只输出结果，比如数字2,即最后的输出一定是一个数字，除了数字一定不要展示其他内容,我只要输出的数字格式为单个字符 例如8，在终端输出的格式为“结果：最终的数字”', img_path='/home/abot/demo/src/abot_vlm/temp/vl_now.jpg'):
+def doubao_vision_api(PROMPT='图片中有一个计算式，请计算一下结果并输出，例如：图中内容为1+1=，你输出为2。图中的内容为2+2=，你输出4。注意，你只输出结果，比如数字2,即最后的输出一定是一个数字，除了数字一定不要展示其他内容,我只要输出的数字格式为单个字符 例如8，在终端输出的格式为“结果：最终的数字”', img_path=None):
     '''
     零一万物大模型开放平台，yi-vision视觉语言多模态大模型API
     '''
@@ -83,6 +89,9 @@ def doubao_vision_api(PROMPT='图片中有一个计算式，请计算一下结�
         base_url="https://ark.cn-beijing.volces.com/api/v3"
     )
     
+    if img_path is None:
+        img_path = os.path.join(TEMP_DIR, 'vl_now.jpg')
+
     # 编码为base64数据
     with open(img_path, 'rb') as image_file:
         image = 'data:image/jpeg;base64,' + base64.b64encode(image_file.read()).decode('utf-8')

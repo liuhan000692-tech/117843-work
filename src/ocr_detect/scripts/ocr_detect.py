@@ -17,11 +17,19 @@ import base64
 import sys
 import numpy as np
 from cnocr import CnOcr
+import os
+
+# 包内目录：<pkg>/scripts/../
+PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEMP_DIR = os.path.join(PKG_DIR, 'temp')
+os.makedirs(TEMP_DIR, exist_ok=True)
 
 from PIL import Image
 import os
 class ocr:
     def __init__(self):
+        # 临时图落在包内 temp 目录，不依赖任何机器绝对路径
+        self.temp_image = os.path.join(TEMP_DIR, 'ocr_now.jpg')
         self.sub=rospy.Subscriber('/usb_cam/image_raw', ROSImage, self.top_view_shot)
     def is_image_complete(self,img_path):
         try:
@@ -72,7 +80,7 @@ class ocr:
         if ocr_det == 1:
             # 保存图像
             rospy.loginfo('保存至temp/ocr_now.jpg')
-            cv2.imwrite('/home/abot/demo/src/ocr_detect/temp/ocr_now.jpg', self.img_bgr)
+            cv2.imwrite(self.temp_image, self.img_bgr)
             # 将ocr_det重置为255
             rospy.set_param('/ocr_det', 255)
             # # 屏幕上展示图像
@@ -80,13 +88,15 @@ class ocr:
             cv2.waitKey(1)
             # 调用ocr模型识别
             #ocr_detection()
-    def ocr_detection( self,img_path='/home/abot/demo/src/ocr_detect/temp/ocr_now.jpg'):
+    def ocr_detection(self, img_path=None):
             global ocr1
+            if img_path is None:
+                img_path = self.temp_image
             while True:
-                if self.is_image_complete('/home/abot/demo/src/ocr_detect/temp/ocr_now.jpg'):
+                if self.is_image_complete(self.temp_image):
                     break
                 else:
-                    cv2.imwrite('/home/abot/demo/src/ocr_detect/temp/ocr_now.jpg', self.img_bgr)
+                    cv2.imwrite(self.temp_image, self.img_bgr)
             result = ocr1.ocr(img_path)
             combined_text = ""  # 创建一个空字符串来存储所有句子
             count = 0  # 初始化计数器

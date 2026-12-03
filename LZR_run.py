@@ -1,431 +1,364 @@
-#!/usr/bin/env python2
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 '''
 Copyright (c) [Zachary]
 本代码受版权法保护，未经授权禁止任何形式的复制、分发、修改等使用行为。
 Author:Zachary
+
+巡检任务主控：
+  语音唤醒(/start_mission) -> 依次访问 4 个检测点 -> 云端识别线索
+  -> 按线索顺序访问任务点 -> 前往终点 -> 终点动作 -> 播报
+
+可靠性约定：
+  * goto() 一律返回 bool，所有调用点都检查返回值；失败则不拍照、不播报已到达。
+  * 所有开环位移动作统一走 _drive_for()，无论正常结束还是异常中断都会发零速，
+    避免残留 linear.x/linear.y 让底盘继续行驶。
+  * 每次启动重置 clue / task_numbers，重复触发不会沿用上次线索。
+  * 视觉服务返回 success=False（采集失败/云端失败）时按"无线索"处理并记录原因。
 '''
-# ==================== 导入依赖库/ROS消息 ====================
-import rospy                                     # ROS 核心Python库
-import actionlib                                 # ROS动作库(用于导航)
-from actionlib_msgs.msg import *                 # 导航状态消息
-from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal   # 导航动作/目标消息
-from nav_msgs.msg import Path                    # 路径消息(未使用)
-from geometry_msgs.msg import PoseWithCovarianceStamped   # 初始位姿消息
-from tf.transformations import quaternion_from_euler   # 欧拉角转四元数(姿态计算)
-from math import pi                              # 圆周率
-from std_msgs.msg import String, Int32           # 标准字符串/整数消息
-from ar_track_alvar_msgs.msg import AlvarMarkers # 二维码标签识别消息(未使用)
-from geometry_msgs.msg import Twist              # 机器人速度控制消息，改速度
-from geometry_msgs.msg import Point              # 坐标点消息(未使用)
-import sys, os, time                             # 系统/时间库
-import dynamic_reconfigure.client               # 动态参数配置(未使用)
-from std_srvs.srv import Trigger, TriggerRequest # 标准服务消息(视觉检测调用)
+import actionlib
+import rospy
+from actionlib_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+from math import cos, pi, sin
+from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+
 # 自定义 TTS 语音播报服务接口
 from TTS_audio.srv import StringService, StringServiceRequest
 
-# ==================== 全局变量定义 ====================
-time_val = 1          # 机器人终点动作计时变量
-clue = 1              # 线索计数(第1条、第2条线索...)
-# 预设的【检测点】索引列表(对应launch文件中的导航点位)
-points=[10,11,12,13]#也就是坐标点
-#points=[13,12,11,10]
-# 存储视觉识别到的【任务编号】(1-9)
-task_numbers = []#9个任务点
-# 点位语音文件映射(未使用，代码中用的是文本播报)
-point_audio = {
-    12: "/home/abot/demo/src/robot_slam/mp3/01.mp3",
-    13: "/home/abot/demo/src/robot_slam/mp3/02.mp3",
-    14: "/home/abot/demo/src/robot_slam/mp3/03.mp3",
-    15: "/home/abot/demo/src/robot_slam/mp3/04.mp3"
-}
-goals = [
-    #注意改非任务点和终点
 
-   #[1.111, 1.238, 270.0],     #31
-   # [1.115, 1.785, 270.0],     #32
-    #[1.115, 2.174, 270.0],     #33
-   # [1.556, 1.238, 270.0],     #40
-   # [1.556, 1.785, 270.0],     # 41
-   # [1.556, 2.174, 270.0],     # 42
-   # [2.001, 1.238, 270.0],     #49
-   # [2.001, 1.785, 270.0],     #50
-   # [2.001, 2.174, 270.0],     #51
-    #[1.4, 1.4, 0.0],
-   # [1.55, 0.35, -90.0],   # 10  检测点1
-   # [2.88, 1.67, 0.0],  # 11  检测点2
-   # [1.46, 2.95, 90.0],   # 12  检测点3
-   # [0.25, 1.59, 180.0],   # 13  检测点4
+def yaw_to_quaternion(yaw):
+    """仅绕 z 轴旋转的四元数，替代 tf.transformations（Melodic 下 tf2_py 无 py3 扩展）。"""
+    return 0.0, 0.0, sin(yaw / 2.0), cos(yaw / 2.0)
 
-    [1.1, 1.35, 270.0],     #31
-    [1.1, 1.85, 270.0],     #32
-    [1.1, 2.3, 270.0],     #33
-    [1.2, 1.35, 270.0],     #40
-    [1.2, 1.85, 270.0],     # 41
-    [1.2, 2.3, 270.0],     # 42
-    [2.0, 1.35, 270.0],     #49
-    [2.0, 1.85, 270.0],     #50
-    [2.0, 2.3, 270.0],     #51
-    [1.4, 1.4, 0.0],
-    [0.27, 1.75, 180.0],   # 10  检测点4
-    [1.65, 3.15, 90.0],  # 11  检测点3
-    [2.88, 1.85, 0.0],   # 12  检测点2
-    [1.58, 0.35, -90.0],   # 13  检测点1
-    [1.111, 1.238, 0.0],   # 14  中转点,没用到暂时
+# ==================== 常量配置 ====================
+# 检测点(对应 goals 下标)
+POINTS = [10, 11, 12, 13]
 
-    #[0.25,2.50, 90.0],     # 15  终点7,8点进
-    [0.4, 2.95, 180.0],    #终点18,27点进
+# 线索编号 -> 任务点(goals 下标)
+TASK_GOAL_MAP = {31: 0, 32: 1, 33: 2, 40: 3, 41: 4, 42: 5, 49: 6, 50: 7, 51: 8}
 
-    [2.88, 1.67, 130.0],
-    [1.5, 3.03, 225.0]
+# 预设导航点位：[x, y, yaw(度)]
+GOALS = [
+    [1.1, 1.35, 270.0],     # 0  任务点 31
+    [1.1, 1.85, 270.0],     # 1  任务点 32
+    [1.1, 2.3, 270.0],      # 2  任务点 33
+    [1.2, 1.35, 270.0],     # 3  任务点 40
+    [1.2, 1.85, 270.0],     # 4  任务点 41
+    [1.2, 2.3, 270.0],      # 5  任务点 42
+    [2.0, 1.35, 270.0],     # 6  任务点 49
+    [2.0, 1.85, 270.0],     # 7  任务点 50
+    [2.0, 2.3, 270.0],      # 8  任务点 51
+    [1.4, 1.4, 0.0],        # 9  中转点
+    [0.27, 1.75, 180.0],    # 10 检测点 4
+    [1.65, 3.15, 90.0],     # 11 检测点 3
+    [2.88, 1.85, 0.0],      # 12 检测点 2
+    [1.58, 0.35, -90.0],    # 13 检测点 1
+    [1.111, 1.238, 0.0],    # 14 中转点(暂未使用)
+    [0.4, 2.95, 180.0],     # 15 终点
+    [2.88, 1.67, 130.0],    # 16 备用点
+    [1.5, 3.03, 225.0],     # 17 备用点
 ]
-# ==================== 核心导航类定义 ====================
-class navigation_demo:
-    # 构造函数：初始化节点、发布者、订阅者、服务客户端
+
+
+class NavigationDemo(object):
     def __init__(self):
-        # 1. 发布者：设置机器人初始位姿(地图坐标系)
-        self.set_pose_pub = rospy.Publisher('/initialpose', PoseWithCovarianceStamped, queue_size=5)
-        # 2. 发布者：播报到达消息(未使用)
+        self.set_pose_pub = rospy.Publisher(
+            '/initialpose', PoseWithCovarianceStamped, queue_size=5)
         self.arrive_pub = rospy.Publisher('/voicewords', String, queue_size=10)
+        self.pub = rospy.Publisher('/cmd_vel', Twist, queue_size=10)
 
-        # 3. 导航动作客户端：连接move_base(ROS官方导航模块)
-        self.move_base = actionlib.SimpleActionClient("move_base", MoveBaseAction)
-        # 等待导航服务启动(超时60秒)
-        self.move_base.wait_for_server(rospy.Duration(60))
-        # 4. 发布者：控制机器人底盘速度(前进/旋转/平移)
-        self.pub = rospy.Publisher("/cmd_vel", Twist, queue_size=1000)
+        self.goal_timeout = rospy.get_param('~goal_timeout', 35.0)
+        self.align_duration = rospy.get_param('~align_duration', 10)
+        self.align_speed = rospy.get_param('~align_speed', 0.4)
 
-        # 5. 连接【视觉大模型检测服务】还有这里
-        rospy.loginfo("等待视觉大模型检测服务 /fruit_detection 可用...")
+        self.move_base = actionlib.SimpleActionClient('move_base', MoveBaseAction)
+        if not self.move_base.wait_for_server(rospy.Duration(60)):
+            rospy.logerr('move_base 在 60s 内未就绪，导航功能不可用')
+
+        rospy.loginfo('等待视觉检测服务 /fruit_detection 可用...')
         rospy.wait_for_service('/fruit_detection', timeout=20)
         self.fruit_detection_service = rospy.ServiceProxy('/fruit_detection', Trigger)
-        rospy.loginfo("视觉大模型检测服务连接成功！")
+        rospy.loginfo('视觉检测服务连接成功')
 
-        # 6. 连接【TTS语音播报服务】
-        rospy.loginfo("等待 TTS 服务 /tts_service 可用...")
+        rospy.loginfo('等待 TTS 服务 /tts_service 可用...')
         rospy.wait_for_service('tts_service', timeout=20)
         self.tts_service = rospy.ServiceProxy('tts_service', StringService)
-        rospy.loginfo("TTS服务连接成功！")
+        rospy.loginfo('TTS 服务连接成功')
 
-    # ------------------- TTS语音播报客户端 -------------------
+        # 任务状态
+        self.task_numbers = []
+        self.clue = 1
+        self._running = False
+
+    # ------------------- TTS 播报 -------------------
     def tts_client(self, text):
-        """
-        功能：调用语音服务播报文本
-        适配：自定义TTS服务，参数为data字段
-        :param text: 要播报的中文文本
-        """
-        # Python2中文编码兼容
-        if isinstance(text, unicode):
-            text = text.encode('utf-8')
         try:
-            # 构造语音服务请求
             request = StringServiceRequest()
-            request.data = text  # 服务接收的关键字段
+            request.data = text
             response = self.tts_service(request)
-            rospy.loginfo("TTS播报成功: %s | 响应: %s" % (text, response.result))
+            rospy.loginfo('TTS 播报: %s | 响应: %s', text, response.result)
             return True
-        except rospy.ServiceException as e:
-            rospy.logerr("TTS服务调用失败: %s" % str(e))
+        except rospy.ServiceException as exc:
+            rospy.logerr('TTS 服务调用失败: %s', exc)
             return False
 
-    # ------------------- 调用视觉检测服务 -------------------
-    def call_fruit_detection_service(self):
-    	"""
-   	功能：调用视觉服务识别线索(返回数字,计算结果)
-    	"""
-    	try:
-            # 设置参数: 启动检测
-            rospy.set_param('/detect', 1)
-            rospy.sleep(0.5)
-            # 调用服务并获取识别结果
+    # ------------------- 视觉识别 -------------------
+    def detect_clue(self):
+        """调用视觉服务。返回线索字符串；失败返回 None。"""
+        try:
             response = self.fruit_detection_service()
-            rospy.loginfo("视觉大模型识别结果: %s" % response.message)
-            return response.message
-    	except rospy.ServiceException as e:
-            rospy.logerr("视觉大模型服务调用失败: %s" % e)
-            return "无"
+        except rospy.ServiceException as exc:
+            rospy.logerr('视觉服务调用异常: %s', exc)
+            return None
 
-    # ------------------- 机器人终点动作(看进终点的路径) -------------------
+        if not response.success:
+            # 采集失败 / 云端失败，消息里带原因
+            rospy.logwarn('视觉服务未返回结果: %s', response.message)
+            return None
+        return response.message
+
+    # ------------------- 速度控制 -------------------
+    def stop_base(self, repeat=3):
+        """连发多次零速，确保底盘不保留最后一条非零指令。"""
+        msg = Twist()
+        for _ in range(repeat):
+            self.pub.publish(msg)
+            rospy.sleep(0.02)
+
+    def _drive_for(self, duration, vx=0.0, vy=0.0, wz=0.0):
+        """按时长开环驱动，退出(含异常/中断)时必定归零。"""
+        msg = Twist()
+        msg.linear.x = vx
+        msg.linear.y = vy
+        msg.angular.z = wz
+        start = rospy.get_time()
+        try:
+            while rospy.get_time() - start < duration and not rospy.is_shutdown():
+                self.pub.publish(msg)
+                rospy.sleep(0.05)
+        finally:
+            self.stop_base()
+
+    # ------------------- 终点动作 -------------------
     def end(self):
-        msg = Twist()
-        msg.linear.x = 1.0  # 后退
-        msg.linear.y = 0.0
-        msg.angular.z = 0.0
-        start = rospy.get_time()
-        while rospy.get_time() - start < 1.2:
-            self.pub.publish(msg)
-            rospy.sleep(0.05)
-        msg.linear.x = 0
-        self.pub.publish(msg)
+        self._drive_for(1.2, vx=1.0)
+
     def end78(self):
-        msg = Twist()
-        msg.linear.x = 0.0  # 后退
-        msg.linear.y = 0.379
-        msg.angular.z = 0.0
-        start = rospy.get_time()
-        while rospy.get_time() - start < 0.5:
-            self.pub.publish(msg)
-            rospy.sleep(0.05)
-        msg.linear.x = 0
-        self.pub.publish(msg)
-        rospy.loginfo("终点：等待 0.5 秒")
+        self._drive_for(0.5, vy=0.379)
         rospy.sleep(0.5)
-        rospy.loginfo("终点：开始侧移")
-        msg.linear.y = 0.0  # 侧移
-        msg.linear.x = 0.45
-        msg.angular.z = 0.0
-        # 侧移 1.0 秒
-        start = rospy.get_time()
-        while rospy.get_time() - start < 2.0:
-            self.pub.publish(msg)
-            rospy.sleep(0.05)
-        
-        # 最终停止
-        msg.linear.y = 0
-        self.pub.publish(msg)
+        self._drive_for(2.0, vx=0.45)
 
     def end1827(self):
-        msg = Twist()
-        msg.linear.x = 0.0  # 后退
-        msg.linear.y = -0.379
-        msg.angular.z = 0.0
-        start = rospy.get_time()
-        while rospy.get_time() - start < 0.7:
-            self.pub.publish(msg)
-            rospy.sleep(0.05)
-        msg.linear.x = 0
-        self.pub.publish(msg)
-        rospy.loginfo("终点：等待 0.5 秒")
+        self._drive_for(0.7, vy=-0.379)
         rospy.sleep(0.5)
-        rospy.loginfo("终点：开始侧移")
-        msg.linear.y = 0.0  # 侧移
-        msg.linear.x = 0.45
-        msg.angular.z = 0.0
-        # 侧移 1.0 秒
-        start = rospy.get_time()
-        while rospy.get_time() - start < 1.2:
-            self.pub.publish(msg)
-            rospy.sleep(0.05)
-        
-        # 最终停止
-        msg.linear.y = 0
-        self.pub.publish(msg)
-    # ------------------- 设置初始位姿 -------------------
+        self._drive_for(1.2, vx=0.45)
+
+    # ------------------- 初始位姿 -------------------
     def set_pose(self, p):
-        """
-        功能：告诉机器人在地图中的初始坐标
-        :param p: [x 坐标, y 坐标, 朝向角度]
-        """
-        if self.move_base is None:
-            return False
         x, y, th = p
-        # 构造位姿消息
         pose = PoseWithCovarianceStamped()
         pose.header.stamp = rospy.Time.now()
         pose.header.frame_id = 'map'
-
         pose.pose.pose.position.x = x
         pose.pose.pose.position.y = y
-
-        # 欧拉角(角度) → 四元数(ROS姿态标准格式)
-        q = quaternion_from_euler(0.0, 0.0, th / 180.0 * pi)
+        q = yaw_to_quaternion(th / 180.0 * pi)
         pose.pose.pose.orientation.x = q[0]
         pose.pose.pose.orientation.y = q[1]
         pose.pose.pose.orientation.z = q[2]
         pose.pose.pose.orientation.w = q[3]
-
-        # 发布初始位姿
         self.set_pose_pub.publish(pose)
         return True
 
-    # ------------------- 导航回调函数 -------------------
+    # ------------------- 导航回调 -------------------
     def _done_cb(self, status, result):
-        """导航完成后自动调用"""
-        rospy.loginfo("导航完成! status=%s result=%s" % (status, result))
-        self.arrive_pub.publish("arrived to target point")
+        rospy.loginfo('导航完成! status=%s result=%s', status, result)
+        self.arrive_pub.publish('arrived to target point')
 
     def _active_cb(self):
-        """导航开始时自动调用"""
-        rospy.loginfo("[Navi] 导航已激活")
+        rospy.loginfo('[Navi] 导航已激活')
 
     def _feedback_cb(self, feedback):
-        """导航过程中实时反馈(无需处理)"""
         pass
-    # ------------------- 核心：导航到目标点 -------------------
-    def goto(self, p):
-        """
-        功能：导航到指定坐标
 
-        :param p: [x, y, 朝向角度]
-        """
-        rospy.loginfo("[Navi] 前往目标点: %s" % p)
-        from geometry_msgs.msg import PoseStamped
-        reset_goal = PoseStamped()
-        reset_goal.header.frame_id = "map"
-        # 构造导航目标消息
+    def _align_heading(self, target_angle):
+        """到点后按目标朝向做一次短促对齐（DWA 角容差过小，靠它兜底）。"""
+        if abs(target_angle) <= 4.0:
+            return
+        msg = Twist()
+        msg.angular.z = self.align_speed if target_angle > 0 else -self.align_speed
+        try:
+            for _ in range(self.align_duration):
+                self.pub.publish(msg)
+                rospy.sleep(0.05)
+        finally:
+            self.stop_base()
+
+    # ------------------- 导航到目标点 -------------------
+    def goto(self, p):
+        """导航到 [x, y, yaw]；成功返回 True，超时/失败/取消返回 False。"""
+        rospy.loginfo('[Navi] 前往目标点: %s', p)
         goal = MoveBaseGoal()
         goal.target_pose.header.frame_id = 'map'
         goal.target_pose.header.stamp = rospy.Time.now()
         goal.target_pose.pose.position.x = p[0]
         goal.target_pose.pose.position.y = p[1]
         goal.target_pose.pose.position.z = 0.0
-        # 姿态转换
-        q = quaternion_from_euler(0.0, 0.0, p[2] / 180.0 * pi)
+        q = yaw_to_quaternion(p[2] / 180.0 * pi)
         goal.target_pose.pose.orientation.x = q[0]
         goal.target_pose.pose.orientation.y = q[1]
         goal.target_pose.pose.orientation.z = q[2]
         goal.target_pose.pose.orientation.w = q[3]
 
-        # 发送导航目标并绑定回调
-        self.move_base.send_goal(goal, self._done_cb, self._active_cb, self._feedback_cb)
-        # 等待导航结果(超时30秒)
-        result = self.move_base.wait_for_result(rospy.Duration(35))
-        if not result:
-            self.move_base.cancel_goal()
-            rospy.loginfo("导航超时，取消目标")
-            return False
-        else:
-            # 判断是否成功到达
-            if self.move_base.get_state() == GoalStatus.SUCCEEDED:
-                rospy.loginfo("到达目标点 %s 成功！" % p)
-                # 抵达后强制原地转向对齐目标角度
-		rospy.sleep(0.2) 
-                twist = Twist()
-                target_angle = p[2]
-                if abs(target_angle) > 4:
-                    twist.angular.z = 0.4 if target_angle > 0 else -0.4
-                    for _ in range(10):
-                        self.pub.publish(twist)
-                        rospy.sleep(0.05)
-        		twist.angular.z = 0
-                    self.pub.publish(twist)
-                return True
+        self.move_base.send_goal(
+            goal, self._done_cb, self._active_cb, self._feedback_cb)
 
-    # ------------------- 取消导航 -------------------
+        finished = self.move_base.wait_for_result(rospy.Duration(self.goal_timeout))
+        if not finished:
+            self.move_base.cancel_goal()
+            rospy.logwarn('[Navi] 导航超时(%.0fs)，已取消目标: %s', self.goal_timeout, p)
+            self.stop_base()
+            return False
+
+        state = self.move_base.get_state()
+        if state != GoalStatus.SUCCEEDED:
+            rospy.logwarn('[Navi] 导航未成功 state=%s，目标: %s', state, p)
+            self.stop_base()
+            return False
+
+        rospy.loginfo('[Navi] 到达目标点 %s', p)
+        self._align_heading(p[2])
+        return True
+
     def cancel(self):
         self.move_base.cancel_all_goals()
+        self.stop_base()
         return True
-    # ------------------- 单个检测点完整任务逻辑 -------------------
+
+    # ------------------- 单检测点任务 -------------------
     def mission(self, point):
-        """
-        单个检测点执行流程：
-        1. 导航到检测点
-        2. 视觉识别线索
-        3. 语音播报线索
-        4. 保存线索编号
-        """
-        global clue, id, find_id
-        id = 0
-        find_id = 0
-        rospy.sleep(0.1)
-        rospy.loginfo("导航到检测点 → 目标点索引%s" % point)
-        # 步骤1: 导航到预设检测点
-        self.goto(goals[point])
+        """导航到检测点并识别线索。成功(含无线索)返回 True，导航失败返回 False。"""
+        rospy.loginfo('导航到检测点 → goals[%s] = %s', point, GOALS[point])
+        if not self.goto(GOALS[point]):
+            rospy.logerr('检测点 goals[%s] 导航失败，跳过识别', point)
+            label = POINTS.index(point) + 1 if point in POINTS else point
+            self.tts_client('前往第%s个检测点失败' % label)
+            return False
 
-        # 步骤2: 调用视觉检测
-        detect_result = self.call_fruit_detection_service()
-        rospy.loginfo("当前检测点%s结果: %s" % (point, detect_result))
+        detect_result = self.detect_clue()
+        if detect_result is None:
+            rospy.logwarn('检测点 goals[%s] 未获得识别结果', point)
+            return False
 
-        # 步骤3: 处理识别结果
-        if detect_result != "无":
-            try:
-                # 转换为数字(任务编号1-9)
-                task_id = int(detect_result)
-                if task_id in [31, 32, 33, 40, 41, 42, 49, 50, 51]:
-                    # 保存有效线索
-                    task_numbers.append(task_id)
-                    rospy.loginfo("收集到任务编号: %s" % task_id)
+        rospy.loginfo('检测点 goals[%s] 识别结果: %s', point, detect_result)
+        if detect_result == '无':
+            rospy.logwarn('检测点 goals[%s] 无有效线索', point)
+            return True
 
-                    # 语音播报: 已检测第X条线索为X号
-                    tts_text = u"  已检测第%d条线索为%d号  " % (clue, task_id)
-                    self.tts_client(tts_text)
-                    clue += 1  # 线索计数+1
-                else:
-                    rospy.logwarn("任务编号超出范围: %s" % task_id)
-            except ValueError:
-                rospy.logwarn("检测结果不是有效数字: %s" % detect_result)
+        try:
+            task_id = int(detect_result)
+        except ValueError:
+            rospy.logwarn('检测结果不是有效数字: %s', detect_result)
+            return False
 
-        # 重置标记
-        id = 0
-        find_id = 0
-    # ------------------- 执行识别 -------------------
-    def recognize(self, p):
-        self.mission(p)
+        if task_id not in TASK_GOAL_MAP:
+            rospy.logwarn('任务编号不在范围内: %s', task_id)
+            return False
+
+        self.task_numbers.append(task_id)
+        rospy.loginfo('收集到任务编号: %s', task_id)
+        self.tts_client('已检测第%d条线索为%d号' % (self.clue, task_id))
+        self.clue += 1
         return True
 
-    # ------------------- 按线索导航到任务点 -------------------
+    # ------------------- 按线索访问任务点 -------------------
     def go_to_task_positions(self):
-        """
-        按识别到的线索，依次导航到对应任务点
-        """
-        rospy.loginfo("开始按顺序前往任务位置: %s" % task_numbers)
-        # 遍历所有线索
-        for idx, task_id in enumerate(task_numbers):
-            
-	    task_map = {
-            	31: 1,
-            	32: 2,
-            	33: 3,
-            	40: 4,
-            	41: 5,
-            	42: 6,
-            	49: 7,
-            	50: 8,
-           	51: 9
-      	    }
- 	    if task_id in task_map:
-		task_num = task_map[task_id]
-                # 导航到线索对应的任务点
-		goal_index =  task_num - 1
-                self.goto(goals[goal_index])
-                rospy.sleep(2)
-                # 语音播报到达任务点
-                tts_text = u"  已到达任务点%d号  " % task_id
-                self.tts_client(tts_text)
-		rospy.loginfo("  已到达任务点%d号  " % task_id)
-            else:
-                rospy.logwarn("任务编号%s无效，跳过" % task_id)
-    # ------------------- 任务启动回调 -------------------
-    def start_mission_callback(self, msg):
-        """
-        订阅/start_mission话题，收到"start"消息后执行全套任务
-        """
-        if msg.data == "start" or "比赛开始" in msg.data or "游戏开始" in msg.data:
-            rospy.loginfo("接收到语音唤醒的启动信号，开始执行任务！")
-            self.tts_client(u"    比赛开始    ")
+        rospy.loginfo('按线索顺序前往任务点: %s', self.task_numbers)
+        arrived = 0
+        for task_id in self.task_numbers:
+            goal_index = TASK_GOAL_MAP.get(task_id)
+            if goal_index is None:
+                rospy.logwarn('任务编号 %s 无效，跳过', task_id)
+                continue
+            if not self.goto(GOALS[goal_index]):
+                rospy.logwarn('前往任务点 %d 号失败，跳过', task_id)
+                continue
+            arrived += 1
+            rospy.sleep(2)
+            self.tts_client('已到达任务点%d号' % task_id)
+        rospy.loginfo('任务点到达 %d/%d', arrived, len(self.task_numbers))
+        return arrived
+
+    # ------------------- 任务入口 -------------------
+    def _run_mission(self):
+        self.task_numbers = []
+        self.clue = 1
+
+        rospy.loginfo('接收到启动信号，开始执行任务')
+        self.tts_client('比赛开始')
+        rospy.sleep(0.5)
+
+        ok_points = 0
+        for i, p in enumerate(POINTS):
+            rospy.loginfo('\n======================================')
+            rospy.loginfo('=== 开始处理第 %d 个检测点 ===', i + 1)
+            rospy.loginfo('======================================\n')
             rospy.sleep(0.5)
-	    #self.end()
-            # 执行所有检测点任务（宽松版）
-            for i, p in enumerate(points):
-                rospy.loginfo("\n======================================")
-                rospy.loginfo("=== 开始处理第 %s 个检测点 ===" % (i+1))
-                rospy.loginfo("======================================\n")
-                rospy.sleep(0.5)
-                self.recognize(p)
-                rospy.sleep(1.0)
-            rospy.loginfo("\n=== 所有检测点处理完成 ===")
-            rospy.loginfo("收集到的任务编号: %s" % task_numbers)
+            if self.mission(p):
+                ok_points += 1
+            rospy.sleep(1.0)
 
-            # 按线索导航
-            self.go_to_task_positions()
+        rospy.loginfo('检测点完成 %d/%d，收集到线索: %s',
+                      ok_points, len(POINTS), self.task_numbers)
 
-            # 导航到终点
-            self.goto(goals[15])
-            # 执行终点动作，7，8，15，16转
-            self.end1827()
-            # 语音播报到达终点
-            tts_text = u"  已到达终点  "
-            self.tts_client(tts_text)
-# ======================== 主函数 ========================
-if __name__ == "__main__":
-    # 1. 初始化ROS节点
-    rospy.init_node('navigation_demo', anonymous=True)
-    rospy.loginfo("导航节点初始化成功！等待语音唤醒信号...")
+        if not self.task_numbers:
+            rospy.logerr('未收集到任何有效线索，任务终止')
+            self.tts_client('未识别到线索，任务终止')
+            self.stop_base()
+            return
 
-    # 3. 创建导航对象
-    navi = navigation_demo()
-    # 4. 订阅启动话题(收到start开始任务)
+        self.go_to_task_positions()
+
+        if not self.goto(GOALS[15]):
+            rospy.logerr('前往终点失败，停止任务')
+            self.tts_client('前往终点失败')
+            self.stop_base()
+            return
+
+        self.end1827()
+        self.tts_client('已到达终点')
+
+    def start_mission_callback(self, msg):
+        if not ('start' in msg.data or '比赛开始' in msg.data or '游戏开始' in msg.data):
+            return
+        if self._running:
+            rospy.logwarn('任务正在执行，忽略重复启动信号')
+            return
+        self._running = True
+        try:
+            self._run_mission()
+        except rospy.ROSInterruptException:
+            rospy.logwarn('任务被中断')
+            raise
+        except Exception as exc:  # 兜底：任何异常都要先停车
+            rospy.logerr('任务异常终止: %s', exc)
+            self.stop_base()
+        finally:
+            self._running = False
+
+
+def main():
+    rospy.init_node('navigation_demo')
+    rospy.loginfo('导航节点初始化成功，等待语音唤醒信号...')
+    navi = NavigationDemo()
     rospy.Subscriber('/start_mission', String, navi.start_mission_callback)
-
-    # 5. 保持节点运行，等待信号
     rospy.spin()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except rospy.ROSInterruptException:
+        pass

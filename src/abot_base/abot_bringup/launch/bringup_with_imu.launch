@@ -11,10 +11,12 @@
         <param name="imu/perform_calibration" value="true" />
     </node>
 
+    <!-- imu_link 只允许一个父帧：base_link。
+         原第二条 base_laser_to_base_link 把 imu_link 又挂在 laser_link 下（父子也写反），
+         与 URDF 的 laser_link 冲突，已删除。雷达 TF 由 robot_state_publisher 依 URDF 发布。 -->
     <node pkg="tf" type="static_transform_publisher" name="base_imu_to_base_link"
-        args="0.04 0 0 0 0  0 /base_link /imu_link 40" />  
-    <node pkg="tf" type="static_transform_publisher" name="base_laser_to_base_link"
-        args="0.06 0 0.19 0 0 0 /laser_link /imu_link 40" />  
+        args="0.04 0 0 0 0 0 base_link imu_link 40" />
+
 
 
     <node pkg="imu_filter_madgwick" type="imu_filter_node" name="imu_filter_madgwick" output="screen" respawn="false" >

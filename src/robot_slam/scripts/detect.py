@@ -4,8 +4,11 @@ Copyright (c) [Zachary]
 Author:Zachary
 '''
 from sys import version_info as _swig_python_version_info
+import os   # 用于按脚本位置定位资源目录
 import sys  # 添加sys模块导入
-sys.path.append('/home/abot/demo/src/robot_slam/resources')  # 添加路径
+# 资源目录相对脚本定位：<pkg>/scripts/../resources（_snowboydetect.so 所在处）
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             os.pardir, 'resources'))
 
 if _swig_python_version_info >= (2, 7, 0):
     def swig_import_helper():

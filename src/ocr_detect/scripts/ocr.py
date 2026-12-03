@@ -11,6 +11,25 @@ import cv2
 import numpy as np
 import os
 
+# 包内目录：<pkg>/scripts/../
+PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FONT_DIR = os.path.join(PKG_DIR, 'ChineseFonts')
+RESULT_DIR = os.path.join(PKG_DIR, 'result')
+os.makedirs(RESULT_DIR, exist_ok=True)
+
+
+def load_font(size=21):
+    """按优先级挑选可用中文字体；均缺失时返回 None（不阻塞识别）。"""
+    for name in ('simsun.ttc', 'KaiTi.ttf', 'STKAITI.TTF', 'Arial.ttf'):
+        path = os.path.join(FONT_DIR, name)
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    return None
+
+
 def get_bbox(array):
     "将结果中的position信息的四个点的坐标信息转换"
     x1 = array[0][0]
@@ -43,7 +62,7 @@ def Draw_OCRResult(blank_img, pt1, pt2, text):
     #绘制矩形框
     draw.rectangle([pt1, pt2], outline=(255, 255, 0), width=3)
     #加载中文字体（指定字体路径、大小和编码）
-    fontStyle = ImageFont.truetype("/home/abot/demo/src/ocr_detect/ChineseFonts/simsun.ttc", size=21, encoding="utf-8")
+    fontStyle = load_font(21)
     #计算文本绘制位置（在矩形框左上角偏移5像素处）
     (x, y) = pt1
     #绘制文本（黑色字体）
@@ -53,7 +72,7 @@ def Draw_OCRResult(blank_img, pt1, pt2, text):
 
 def ocr_detect():
     rospy.init_node('ocr_detect', anonymous=True)
-    img_path = rospy.get_param('image_path', "/home/abot/demo/src/ocr_detect/image/11.jpg")
+    img_path = rospy.get_param('image_path', os.path.join(PKG_DIR, 'image', '11.jpg'))
     
     while not rospy.is_shutdown():
         im = cv2.imread(img_path)
@@ -83,7 +102,7 @@ def ocr_detect():
         # 提取文件名部分
         base_name = os.path.basename(img_path)
         file_name, _ = os.path.splitext(base_name)
-        save_path = f'/home/abot/demo/src/ocr_detect/result/OCR_result_{file_name}.jpg'
+        save_path = os.path.join(RESULT_DIR, 'OCR_result_%s.jpg' % file_name)
         cv2.imwrite(save_path, images)
         
         # 等待新的图片路径更新

@@ -7,7 +7,9 @@ Author:Zachary
 '''
 from cnocr import CnOcr
 
-img_path = '/home/abot/demo/src/ocr_detect/image/11.jpg'
+import os
+PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+img_path = os.path.join(PKG_DIR, 'image', '11.jpg')
 ocr = CnOcr() 
 result = ocr.ocr(img_path)
 #print(result)

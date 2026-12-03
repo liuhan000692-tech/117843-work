@@ -1,9 +1,10 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 '''
 Copyright (c) [Zachary]
 本代码受版权法保护，未经授权禁止任何形式的复制、分发、修改等使用行为。
 Author:Zachary
 '''
+import os
 import rospy
 from std_msgs.msg import String
 import decoder
@@ -48,8 +49,10 @@ if __name__ == '__main__':
     # 初始化ROS节点
     rospy.init_node('game_node', anonymous=True)
     
-    # 设置模型路径
-    model = '/home/abot/demo/src/robot_slam/resources/models/startGame.pmdl'
+    # 设置模型路径（相对本脚本定位到 <pkg>/resources/models）
+    model = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         os.pardir, 'resources', 'models', 'startGame.pmdl')
+    model = os.path.normpath(model)
     
     # 捕获SIGINT信号，例如Ctrl+C
     signal.signal(signal.SIGINT, signal_handler)

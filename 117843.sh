@@ -1,18 +1,88 @@
 #!/bin/bash
+# ============================================================================
+# 一键启动（统一工作空间 ~/117843）
+#
+# 用法：
+#   ./117843.sh            已知地图导航 + 完整巡检任务（默认，推荐）
+#   ./117843.sh map        仅建图（gmapping），不启动 amcl / move_base
+#   ./117843.sh help       显示本帮助
+#
+# 重要：建图与定位都会发布 map -> odom，两者互斥，不要同时运行。
+#       建图完成后用 `roslaunch robot_slam save_map.launch` 保存地图。
+# ============================================================================
+set -u
 
-# 杀死残留节点（极速版）
-rosnode kill -a
+WORKSPACE="${WORKSPACE:-$HOME/117843}"
+MODE="${1:-nav}"
+TAB_COUNT=0
+
+case "$MODE" in
+  nav|map) ;;
+  help|-h|--help)
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+  *)
+    echo "未知模式: $MODE（可选: nav / map）" >&2
+    exit 2
+    ;;
+esac
+
+if [ ! -f "$WORKSPACE/devel/setup.bash" ]; then
+  echo "未找到 $WORKSPACE/devel/setup.bash，请先 catkin_make" >&2
+  exit 1
+fi
+
+SRC="source $WORKSPACE/devel/setup.bash"
+
+# ---------- 启动前自检（只告警，不阻塞） ----------
+for dev in /dev/abot /dev/rplidar /dev/video0; do
+  [ -e "$dev" ] || echo "[警告] 设备不存在: $dev（底盘/雷达/相机会启动失败）"
+done
+if [ -z "${VOLC_TTS_APPID:-}" ] || [ -z "${VOLC_TTS_TOKEN:-}" ]; then
+  echo "[警告] 未设置 VOLC_TTS_APPID / VOLC_TTS_TOKEN，语音播报会失败"
+fi
+if [ -z "${VOLC_ARK_API_KEY:-}" ]; then
+  echo "[警告] 未设置 VOLC_ARK_API_KEY，视觉识别会失败"
+fi
+
+# ---------- 清理上次残留节点 ----------
+rosnode kill -a >/dev/null 2>&1
 sleep 0.5
 
-# 极速一键启动（统一工作空间：demo）
-gnome-terminal --window -e 'bash -c "roscore; exec bash"' \
---tab -e 'bash -c "sleep 2; source ~/117843/devel/setup.bash; roslaunch abot_bringup robot_with_imu.launch; exec bash"' \
---tab -e 'bash -c "sleep 4; source ~/117843/devel/setup.bash; roslaunch robot_slam gmapping.launch; exec bash"' \
---tab -e 'bash -c "sleep 5; source ~/117843/devel/setup.bash; roslaunch robot_slam view_nav.launch; exec bash"' \
---tab -e 'bash -c "sleep 6; source ~/117843/devel/setup.bash; roslaunch track_tag usb_cam_with_calibration.launch; exec bash"' \
---tab -e 'bash -c "sleep 7; source ~/117843/devel/setup.bash; roslaunch track_tag ar_track_camera.launch; exec bash"' \
---tab -e 'bash -c "sleep 8; cd ~/117843/src/abot_vlm/scripts && python3 identify_service.py; exec bash"' \
---tab -e 'bash -c "sleep 10; source ~/117843/devel/setup.bash; roslaunch robot_slam navigation.launch; exec bash"' \
---tab -e 'bash -c "sleep 12; source ~/117843/devel/setup.bash; python ~/117843/src/TTS_audio/scripts/TTS.py; exec bash"' \
---tab -e 'bash -c "sleep 13; source ~/117843/devel/setup.bash; cd ~/117843/ && python2 LZR_run.py; exec bash"' \
---tab -e 'bash -c "sleep 14; cd ~/117843/src/robot_slam/scripts; python start.py; exec bash"'
+start_tab() {
+  local title="$1"
+  local cmd="$2"
+  if [ "$TAB_COUNT" -eq 0 ]; then
+    gnome-terminal --window --title="$title" -- bash -c "$cmd; exec bash" &
+  else
+    gnome-terminal --tab --title="$title" -- bash -c "$cmd; exec bash" &
+  fi
+  TAB_COUNT=$((TAB_COUNT + 1))
+  sleep 0.3
+}
+
+start_tab "roscore" "roscore"
+
+if [ "$MODE" = "map" ]; then
+  # ---------------- 建图模式 ----------------
+  start_tab "base"      "sleep 2; $SRC; roslaunch abot_bringup robot_with_imu.launch"
+  start_tab "gmapping"  "sleep 5; $SRC; roslaunch robot_slam gmapping.launch"
+  start_tab "rviz"      "sleep 6; $SRC; roslaunch robot_slam view_mapping.launch"
+  echo "建图模式已启动。建图完成后执行："
+  echo "  $SRC; roslaunch robot_slam save_map.launch"
+  exit 0
+fi
+
+# ---------------- 导航 + 任务模式 ----------------
+start_tab "base"      "sleep 2; $SRC; roslaunch abot_bringup robot_with_imu.launch"
+start_tab "rviz"      "sleep 4; $SRC; roslaunch robot_slam view_nav.launch"
+start_tab "usb_cam"   "sleep 5; $SRC; roslaunch track_tag usb_cam_with_calibration.launch"
+start_tab "ar_tag"    "sleep 6; $SRC; roslaunch track_tag ar_track_camera.launch"
+start_tab "vlm"       "sleep 7; cd $WORKSPACE/src/abot_vlm/scripts && python3 identify_service.py"
+# navigation 必须在相机/驱动之后启动，AMCL 需要 scan 与 TF 同时就绪
+start_tab "navigation" "sleep 9; $SRC; roslaunch robot_slam navigation.launch"
+start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/TTS.py"
+# 任务主控要等 /fruit_detection 与 /tts_service 起来
+start_tab "mission"   "sleep 12; $SRC; python3 $WORKSPACE/LZR_run.py"
+start_tab "wakeup"    "sleep 13; $SRC; cd $WORKSPACE/src/robot_slam/scripts && python3 start.py"

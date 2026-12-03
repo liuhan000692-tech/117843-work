@@ -18,11 +18,13 @@ logging.basicConfig()
 logger = logging.getLogger("snowboy")
 logger.setLevel(logging.INFO)
 TOP_DIR = os.path.dirname(os.path.abspath(__file__))
+# 资源目录相对脚本定位：<pkg>/scripts/../resources
+RES_DIR = os.path.join(os.path.dirname(TOP_DIR), "resources")
 
-RESOURCE_FILE = ("/home/abot/demo/src/robot_slam/resources/common.res")
-#DETECT_DING = os.path.join(TOP_DIR, "resources/ding.wav")
-DETECT_DING = ( "/home/abot/demo/src/robot_slam/resources/startGame.wav")
-DETECT_DONG = ("/home/abot/demo/src/robot_slam/resources/dong.wav")
+RESOURCE_FILE = os.path.join(RES_DIR, "common.res")
+#DETECT_DING = os.path.join(RES_DIR, "ding.wav")
+DETECT_DING = os.path.join(RES_DIR, "startGame.wav")
+DETECT_DONG = os.path.join(RES_DIR, "dong.wav")
 
 def py_error_handler(filename, line, function, err, fmt):
     pass
