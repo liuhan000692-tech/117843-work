@@ -1,0 +1,39 @@
+# ===== ROS 编译产物 =====
+/build/
+/devel/
+/logs/
+*.catkin_workspace
+
+# ===== C/C++ 中间文件 =====
+*.o
+*.so
+*.a
+*.pyc
+*.pyo
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+
+# ===== 运行时产物 =====
+output.mp3
+/src/abot_vlm/temp/
+/src/abot_vlm/temp2/
+/src/ocr_detect/temp/
+/src/ocr_detect/result/
+*.log
+
+# ===== 密钥（禁止提交）=====
+src/abot_vlm/scripts/API_KEY.local.py
+.env
+
+# ===== 版权字体（体积大且不可再分发，需自行准备）=====
+src/ocr_detect/ChineseFonts/*.ttf
+src/ocr_detect/ChineseFonts/*.TTF
+src/ocr_detect/ChineseFonts/*.ttc
+
+# ===== 编辑器 / 系统 =====
+.vscode/
+.idea/
+*.swp
+.DS_Store
