@@ -88,9 +88,15 @@ if [ "$MODE" = "check" ]; then
   start_tab "base"       "sleep 2; $SRC; roslaunch abot_bringup robot_with_imu.launch"
   start_tab "navigation" "sleep 5; $SRC; roslaunch robot_slam navigation.launch"
   start_tab "rviz"       "sleep 7; $SRC; roslaunch robot_slam view_nav.launch"
-  start_tab "selfcheck"  "sleep 12; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py"
-  echo "自检模式：在 RViz 用 2D Pose Estimate 设好初始位姿后，"
-  echo "重新执行自检:  $SRC; python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py"
+  start_tab "selfcheck"  "sleep 12; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/check_localization.py; echo; python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py"
+  echo "自检模式（不启动任务主控与语音，车不会动）："
+  echo "  1) check_localization.py  确认 AMCL 在跑、/initialpose 能被接收、map->odom 未冲突"
+  echo "  2) check_map_alignment.py 统计激光与地图墙线的贴合度"
+  echo ""
+  echo "在 RViz 用 2D Pose Estimate 设好位姿后，可单独复跑："
+  echo "  $SRC"
+  echo "  python3 $WORKSPACE/src/robot_slam/scripts/check_localization.py --pose \"x y yaw\" --nomotion"
+  echo "  python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py"
   exit 0
 fi
 

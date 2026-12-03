@@ -26,92 +26,22 @@
 '''
 import argparse
 import math
+import os
+import sys
 
 import numpy as np
 import rospy
 from nav_msgs.msg import OccupancyGrid
 from sensor_msgs.msg import LaserScan
-from tf2_msgs.msg import TFMessage
+
+# 允许直接以脚本路径运行（rosrun 与本文件同目录时同样有效）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 MAX_BEAMS = 150          # 评估用激光束上限，控制耗时
 OCCUPIED_THRESHOLD = 65  # OccupancyGrid 中视为墙的阈值
 
 
-def norm(name):
-    return name.lstrip('/')
-
-
-class TfBuffer(object):
-    """极简 TF 缓存：只做 child -> parent 的单链回溯，够本工具使用。"""
-
-    def __init__(self):
-        self.edges = {}
-        rospy.Subscriber('/tf', TFMessage, self._cb, queue_size=200)
-        rospy.Subscriber('/tf_static', TFMessage, self._cb, queue_size=200)
-
-    def _cb(self, msg):
-        for tr in msg.transforms:
-            self.edges[norm(tr.child_frame_id)] = (
-                norm(tr.header.frame_id), transform_to_matrix(tr.transform))
-
-    def lookup(self, target, source, timeout=5.0):
-        deadline = rospy.get_time() + timeout
-        while not rospy.is_shutdown() and rospy.get_time() < deadline:
-            mat = self._walk(norm(target), norm(source))
-            if mat is not None:
-                return mat
-            rospy.sleep(0.1)
-        return None
-
-    def _walk(self, target, source):
-        mat = np.eye(4)
-        cur = source
-        seen = set()
-        for _ in range(32):
-            if cur == target:
-                return mat
-            if cur in seen or cur not in self.edges:
-                return None
-            seen.add(cur)
-            parent, tf = self.edges[cur]
-            mat = tf.dot(mat)   # T_parent_child * T(...)child_source
-            cur = parent
-        return None
-
-    def chain(self, target, source):
-        """返回从 source 回溯到 target 的帧名列表，用于打印。"""
-        names = [source]
-        cur = source
-        for _ in range(32):
-            if cur == norm(target):
-                return names
-            if cur not in self.edges:
-                return names
-            cur = self.edges[cur][0]
-            names.append(cur)
-        return names
-
-
-def transform_to_matrix(tr):
-    x, y, z, w = tr.rotation.x, tr.rotation.y, tr.rotation.z, tr.rotation.w
-    n = x * x + y * y + z * z + w * w
-    if n < 1e-12:
-        rot = np.eye(3)
-    else:
-        s = 2.0 / n
-        rot = np.array([
-            [1 - s * (y * y + z * z), s * (x * y - z * w), s * (x * z + y * w)],
-            [s * (x * y + z * w), 1 - s * (x * x + z * z), s * (y * z - x * w)],
-            [s * (x * z - y * w), s * (y * z + x * w), 1 - s * (x * x + y * y)],
-        ])
-    mat = np.eye(4)
-    mat[:3, :3] = rot
-    mat[:3, 3] = [tr.translation.x, tr.translation.y, tr.translation.z]
-    return mat
-
-
-def yaw_of(mat):
-    return math.atan2(mat[1, 0], mat[0, 0])
+from tf_lite import TfBuffer, yaw_of  # noqa: E402  (同目录下的极简 TF 工具)
 
 
 def extract_points(scan, max_range):
