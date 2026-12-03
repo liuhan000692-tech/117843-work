@@ -5,6 +5,7 @@
 # 用法：
 #   ./117843.sh            已知地图导航 + 完整巡检任务（默认，推荐）
 #   ./117843.sh map        仅建图（gmapping），不启动 amcl / move_base
+#   ./117843.sh check      定位自检：起底盘/导航/RViz，并跑激光-地图贴合度检查
 #   ./117843.sh help       显示本帮助
 #
 # 重要：建图与定位都会发布 map -> odom，两者互斥，不要同时运行。
@@ -17,9 +18,9 @@ MODE="${1:-nav}"
 TAB_COUNT=0
 
 case "$MODE" in
-  nav|map) ;;
+  nav|map|check) ;;
   help|-h|--help)
-    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
   *)
@@ -78,6 +79,18 @@ if [ "$MODE" = "map" ]; then
   start_tab "rviz"      "sleep 6; $SRC; roslaunch robot_slam view_mapping.launch"
   echo "建图模式已启动。建图完成后执行："
   echo "  $SRC; roslaunch robot_slam save_map.launch"
+  exit 0
+fi
+
+if [ "$MODE" = "check" ]; then
+  # ---------------- 定位自检模式 ----------------
+  # 只起底盘、已知地图导航与 RViz，不启动任务主控/语音，避免自检时车动起来。
+  start_tab "base"       "sleep 2; $SRC; roslaunch abot_bringup robot_with_imu.launch"
+  start_tab "navigation" "sleep 5; $SRC; roslaunch robot_slam navigation.launch"
+  start_tab "rviz"       "sleep 7; $SRC; roslaunch robot_slam view_nav.launch"
+  start_tab "selfcheck"  "sleep 12; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py"
+  echo "自检模式：在 RViz 用 2D Pose Estimate 设好初始位姿后，"
+  echo "重新执行自检:  $SRC; python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py"
   exit 0
 fi
 

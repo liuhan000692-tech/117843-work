@@ -461,7 +461,7 @@ Visualization Manager:
   Value: true
   Views:
     Current:
-      Angle: -1.6350311040878296
+      Angle: 0
       Class: rviz/TopDownOrtho
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
