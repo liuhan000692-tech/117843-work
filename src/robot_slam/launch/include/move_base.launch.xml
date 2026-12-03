@@ -10,6 +10,11 @@
     <rosparam file="$(find robot_slam)/params/carto/move_base_params.yaml" command="load" />
     <rosparam file="$(find robot_slam)/params/carto/global_planner_params.yaml" command="load" />
     <remap from="/cmd_vel" to="/cmd_vel" />
-    <remap from="/odom" to="/odom" />
+    <!-- DWA 用 odom 话题只是为了读"实测速度"（base_odom_.twist）。
+         融合后的 /odom 由 odom_ekf.py 转发，只填了 pose、twist 恒为 0，
+         导致 DWA 的 scaling/防振荡判断失效。这里只把规划器的 odom 订阅
+         指向底盘原始 /wheel_odom（其 twist 由驱动填入），
+         定位与 TF 仍沿用 map->odom(robot_pose_ekf) 融合结果，不受影响。 -->
+    <remap from="odom" to="/wheel_odom" />
   </node>
 </launch>

@@ -27,4 +27,8 @@
     <arg name="initial_pose_a" value="$(arg initial_pose_a)" />
   </include>
 
+  <!-- 避障诊断：只订阅，不发指令。日志形如 [avoidance] ... -->
+  <node name="avoidance_monitor" pkg="robot_slam" type="avoidance_monitor.py"
+        output="screen" respawn="false" />
+
 </launch>
