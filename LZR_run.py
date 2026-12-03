@@ -47,13 +47,13 @@ GOALS = [
     [1.1, 2.3, 270.0],      # 2  任务点 33
     [1.2, 1.35, 270.0],     # 3  任务点 40
     [1.2, 1.85, 270.0],     # 4  任务点 41
-    [1.2, 2.3, 270.0],      # 5  任务点 42
+    [0.95, 2.75, 270.0],    # 5  任务点 42（原 [1.2, 2.3] 中心即占用格，见下）
     [2.0, 1.35, 270.0],     # 6  任务点 49
     [2.0, 1.85, 270.0],     # 7  任务点 50
     [2.0, 2.3, 270.0],      # 8  任务点 51
     [1.4, 1.4, 0.0],        # 9  中转点
     [0.27, 1.75, 180.0],    # 10 检测点 4
-    [1.65, 3.15, 90.0],     # 11 检测点 3
+    [1.95, 3.10, 90.0],     # 11 检测点 3（原 [1.65, 3.15] 足迹压墙，见下）
     [2.88, 1.85, 0.0],      # 12 检测点 2
     [1.58, 0.35, -90.0],    # 13 检测点 1
     [1.111, 1.238, 0.0],    # 14 中转点(暂未使用)
@@ -70,9 +70,9 @@ class NavigationDemo(object):
         self.arrive_pub = rospy.Publisher('/voicewords', String, queue_size=10)
         self.pub = rospy.Publisher('/cmd_vel', Twist, queue_size=10)
 
+        # 单段导航超时；实车若"能持续沿有效路径前进但 35s 不够"，
+        # 用 python3 LZR_run.py _goal_timeout:=55.0 覆盖即可，不必改代码
         self.goal_timeout = rospy.get_param('~goal_timeout', 35.0)
-        self.align_duration = rospy.get_param('~align_duration', 10)
-        self.align_speed = rospy.get_param('~align_speed', 0.4)
 
         self.move_base = actionlib.SimpleActionClient('move_base', MoveBaseAction)
         if not self.move_base.wait_for_server(rospy.Duration(60)):
@@ -174,27 +174,19 @@ class NavigationDemo(object):
 
     # ------------------- 导航回调 -------------------
     def _done_cb(self, status, result):
-        rospy.loginfo('导航完成! status=%s result=%s', status, result)
-        self.arrive_pub.publish('arrived to target point')
+        # status: GoalStatus 常量；reason: move_base 给出的成败原因
+        reason = self.move_base.get_goal_status_text()
+        rospy.loginfo('[Navi] 导航结束 state=%s reason=%s', status, reason)
+        if status == GoalStatus.SUCCEEDED:
+            self.arrive_pub.publish('arrived to target point')
+        else:
+            rospy.logwarn('[Navi] 未成功到达（state=%s），不发布到达消息', status)
 
     def _active_cb(self):
         rospy.loginfo('[Navi] 导航已激活')
 
     def _feedback_cb(self, feedback):
         pass
-
-    def _align_heading(self, target_angle):
-        """到点后按目标朝向做一次短促对齐（DWA 角容差过小，靠它兜底）。"""
-        if abs(target_angle) <= 4.0:
-            return
-        msg = Twist()
-        msg.angular.z = self.align_speed if target_angle > 0 else -self.align_speed
-        try:
-            for _ in range(self.align_duration):
-                self.pub.publish(msg)
-                rospy.sleep(0.05)
-        finally:
-            self.stop_base()
 
     # ------------------- 导航到目标点 -------------------
     def goto(self, p):
@@ -229,7 +221,7 @@ class NavigationDemo(object):
             return False
 
         rospy.loginfo('[Navi] 到达目标点 %s', p)
-        self._align_heading(p[2])
+        # 目标已带朝向，move_base 会自己收敛；此处不再额外补转
         return True
 
     def cancel(self):

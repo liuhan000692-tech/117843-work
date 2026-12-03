@@ -6,9 +6,11 @@ DWAPlannerROS:
   # 常规巡航不采样倒车（原 -0.4 会让"DWA 一次倒车"看起来像莫名后退）
   min_vel_x: 0.0
 
-  # 横移：底盘横移反馈确认前不启用（vy_samples 为 0 时该项不生效，保留占位）
-  max_vel_y: 0.20
-  min_vel_y: -0.20
+  # 横移：完全禁用。
+  # Melodic 下 vy_samples: 0 并不会关闭横移采样（实测仍出现 vy=0.20），
+  # 正确做法是让 y 速度区间收缩到 0，并保留 1 个采样点。
+  max_vel_y: 0.0
+  min_vel_y: 0.0
 
   # 平移速度窗口
   max_vel_trans: 0.25
@@ -31,8 +33,9 @@ DWAPlannerROS:
 # Forward Simulation Parameters
   sim_time: 2.0
   vx_samples: 10
-  # 0 = 不采样横移；等底盘 /wheel_odom 能给出可信的 linear.y 反馈后再调大
-  vy_samples: 0
+  # 配合 min_vel_y=max_vel_y=0 使用：1 个采样点即 vy 恒为 0。
+  # 等底盘 /wheel_odom 给出可信的 linear.y 反馈后，再放开 y 区间与本值。
+  vy_samples: 1
   vth_samples: 20
   controller_frequency: 10.0
 
@@ -52,5 +55,5 @@ DWAPlannerROS:
   publish_traj_pc : true
   publish_cost_grid_pc: true
 
-# Holonomic 配置保留，但 vy_samples=0 时实际不做横移规划
+# Holonomic 配置保留；因 min/max_vel_y=0，实际横移速度恒为 0
   holonomic_robot: true

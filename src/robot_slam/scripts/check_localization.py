@@ -116,6 +116,8 @@ def parse_args():
     parser.add_argument('--fixed-frame', default='map')
     parser.add_argument('--base-frame', default='base_link')
     parser.add_argument('--map-topic', default='/map')
+    parser.add_argument('--suggest-pose', action='store_true',
+                        help='按当前 map->base_link 打印可直接粘贴的 INITIAL_POSE 行')
     parser.add_argument('--wait', type=float, default=5.0)
     args, _ = parser.parse_known_args(rospy.myargv()[1:])
     return args
@@ -340,6 +342,16 @@ def main():
     rospy.sleep(1.5)  # 先攒一段 TF 再统计
     mat = report_tf(args, tf_buffer, conflict)
     report_map(args, mat)
+
+    if args.suggest_pose:
+        section('初始位姿建议')
+        if mat is None:
+            fail('拿不到 %s -> %s，无法给出建议' % (args.fixed_frame, args.base_frame))
+        else:
+            print('  前提：此刻 RViz 里激光点已贴合地图墙线（位置准确）。')
+            print('  把下面一行写进 config/local.env，之后启动即自动定位：')
+            print('    export INITIAL_POSE="%.2f %.2f %.0f"'
+                  % (mat[0, 3], mat[1, 3], math.degrees(yaw_of(mat))))
 
     if args.pose is not None:
         verify_pose(args, tf_buffer)

@@ -129,5 +129,6 @@ start_tab "vlm"       "sleep 7; cd $WORKSPACE/src/abot_vlm/scripts && python3 id
 start_tab "navigation" "sleep 9; $SRC; roslaunch robot_slam navigation.launch $NAV_ARGS"
 start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/TTS.py"
 # 任务主控要等 /fruit_detection 与 /tts_service 起来
+# 若某段路"能持续沿有效路径前进但 35s 不够"，在此行末尾加 _goal_timeout:=55.0
 start_tab "mission"   "sleep 12; $SRC; python3 $WORKSPACE/LZR_run.py"
 start_tab "wakeup"    "sleep 13; $SRC; cd $WORKSPACE/src/robot_slam/scripts && python3 start.py"
