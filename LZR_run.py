@@ -98,16 +98,16 @@ GOALS = [
 #   * 之后沿南侧通道东行、再北上东侧通道，五段中转均为 0.3~1.6m 的短直行，
 #     合计约 5.1m。
 #
-# 用含 padding 的外接圆 0.277m 逐段复核（route_check.py --pos 每段一次）：
-#   0.30,1.30 -> 0.76,0.84   余隙 0.297m  OK
-#   0.76,0.84 -> 2.24,0.84   余隙 0.260m  ← 低于 0.277m，判为被挡
+# 用含 padding 的外接圆 0.291m 逐段复核（route_check.py --pos 每段一次）：
+#   0.30,1.30 -> 0.76,0.84   余隙 0.297m  贴边（仅比 0.291 多 6mm）
+#   0.76,0.84 -> 2.24,0.84   余隙 0.260m  ← 低于 0.291m，判为被挡
 #   2.24,0.84 -> 2.38,1.12   余隙 0.242m  ← 同样低于
-#   2.38,1.12 -> 2.38,2.70   余隙 0.280m  贴边（仅多 3mm）
-#   2.38,2.70 -> 1.95,3.10   余隙 0.281m  贴边
-# 南侧通道净宽约 0.52m，而 2×0.277=0.554m —— 按新半径这条通道实际走不通，
+#   2.38,1.12 -> 2.38,2.70   余隙 0.280m  ← 也低于（padding 3cm->4cm 后翻过来的）
+#   2.38,2.70 -> 1.95,3.10   余隙 0.281m  ← 同上
+# 南侧通道净宽约 0.52m，而 2×0.291=0.582m —— 按 4cm padding 这条通道走不通，
 # 不是坐标微调能解决的。现场三选一后再改这张表：
 #   a) 换路线：从挡板北侧绕（先用 route_check.py --from 10 --to 11 看备选折点）；
-#   b) 核实 padding：若实测外廓确实小于名义值，把 footprint 改小，
+#   b) 核实 padding：若实测外廓确实小于名义值，把 footprint/padding 改小，
 #      再把 route_check 的 --radius 同步改小后重算；
 #   c) 接受低速贴边通过：必须先量出实际车角净空，不能用 0.242m 的静态值当结论。
 #
@@ -116,7 +116,7 @@ GOALS = [
 #   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 \
 #           --map src/robot_slam/maps/my_map2.yaml
 #   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 \
-#           --map src/robot_slam/maps/my_map2_with_barriers.yaml --radius 0.277
+#           --map src/robot_slam/maps/my_map2_with_barriers.yaml --radius 0.291
 # 注意：这条绕行是为 my_map.yaml（中央挡板还在）准备的。用 my_map2.yaml 时
 # 挡板已从图上擦除，10->11 直连只有 2.16m、最小余隙 0.42m，绕行是多余的。
 # 程序会自动判断：见下方 TRANSIT_GATE，地图上检测不到挡板就直接直连。
@@ -148,9 +148,9 @@ TRANSIT_CORRIDOR = {
     11: (10, 11),    # 检测点4 -> 检测点3 的直连走廊
 }
 
-# 走廊带宽半宽：车体半宽 0.15 + footprint_padding 0.03 = 0.18m。
+# 走廊带宽半宽：车体半宽 0.15 + footprint_padding 0.04 = 0.19m。
 # 改 footprint 或 footprint_padding 时必须同步这里。
-CORRIDOR_HALF_WIDTH = 0.18
+CORRIDOR_HALF_WIDTH = 0.19
 # 位姿新鲜度：TF 链/AMCL 都超过该秒数就认为"无法确认位姿"，
 # 不再拿旧位姿（或预设起点）当直连依据
 CORRIDOR_POSE_MAX_AGE = 2.0
@@ -192,9 +192,9 @@ class NavigationDemo(object):
         # 打开后会沿车头找 0.35~0.80m 的空点先走一步；找不到则本轮不发第一个检测点。
         self.start_kick = rospy.get_param('~start_kick', 0.0)
         # 能否原地转向的判据半径：必须与 footprint + footprint_padding 一致。
-        # 名义 0.36x0.30 加 3cm padding 后 = hypot(0.21, 0.18) = 0.277m；
-        # 仍写 0.234 会漏报"余隙其实不够、一转就蹭"的起点。
-        self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.277)
+        # 名义 0.36x0.30 加 4cm padding 后 = hypot(0.22, 0.19) = 0.291m；
+        # 仍写 0.234/0.277 会漏报"余隙其实不够、一转就蹭"的起点。
+        self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.291)
         self.start_waypoint = rospy.get_param('~start_waypoint', '')
 
         # 起点位姿与静态地图：判断"能不能原地转向"，并自动生成起步点
@@ -526,7 +526,7 @@ class NavigationDemo(object):
         注意 ~start_kick 默认已是 0（关闭）：本函数只在显式打开时才做检查，
         关闭时直接返回 'enough'，任务照常发第一个检测点。
 
-        起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.277m），
+        起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.291m），
         move_base 无法在原地转向：全局路径一开始就要拐弯，DWA 出不了可行轨迹，
         只能落到 rotate_recovery 整圈转。先给一个与车头同向的短目标，车不用
         转就能先离开停车位。

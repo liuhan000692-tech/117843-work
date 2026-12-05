@@ -463,7 +463,15 @@ def main():
     # ---- 2. 扇区对照 ----
     mark_range = args.mark_range
     if mark_range is None:
-        mark_range = rospy.get_param('/move_base/local_costmap/obstacle_range', 1.0)
+        # plugins 写法下 obstacle_range 在 obstacle_layer/ 命名空间里；
+        # 旧式写法在 costmap 顶层。两条都查，避免回退到 1.0 让判定范围偏小。
+        for key in ('/move_base/local_costmap/obstacle_layer/obstacle_range',
+                    '/move_base/local_costmap/obstacle_range'):
+            mark_range = rospy.get_param(key, None)
+            if mark_range is not None:
+                break
+        if mark_range is None:
+            mark_range = 1.0
     centre = t_cost_base[:2, 3]
     rows, gaps, beyond = sector_compare(
         scan, costmap, t_cost_laser, centre, bins=args.bins, tol=args.tol,

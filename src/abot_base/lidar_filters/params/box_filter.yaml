@@ -3,9 +3,13 @@ scan_filter_chain:
   type: laser_filters/LaserScanBoxFilter
   params:
     box_frame: laser_link
-    min_x: -0.15
-    max_x: 0.15
-    min_y: -0.15
-    max_y: 0.15
+    # 过滤盒 ±0.15 -> ±0.09：这个盒子原本用来挡掉车体自身（轮子/外壳）的回波，
+    # 但 0.15m 会把贴在车头/车侧的临时挡板一起滤掉，代价地图上就缺那一截。
+    # 收到 0.09m 后仍需确认：RViz 里 /scan_filtered 不应出现固定不动的近距点
+    # （那是自车回波），否则说明收缩过度，按 0.10 再回调。
+    min_x: -0.09
+    max_x: 0.09
+    min_y: -0.09
+    max_y: 0.09
     min_z: -0.1
     max_z: 0.1

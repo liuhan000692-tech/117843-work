@@ -2,11 +2,20 @@ global_costmap:
    global_frame: map
    robot_base_frame: base_link
 
+   # 10 Hz 更新：T 字形临时围挡出现后，全局路径要尽快重算，
+   # 否则 DWA 会一直沿着"穿过挡板的旧路径"往前挤。
    update_frequency: 10.0
-   publish_frequency: 10.0
-   resolution: 0.1
+   publish_frequency: 5.0
+   transform_tolerance: 0.5
 
-   static_map: true
+   # 0.1 -> 0.02：与 map_server 的地图分辨率一致。0.1m 的粗格会把 8cm 厚的
+   # 围挡量化掉半格，还会把目标点吸到相邻格，出现"目标格被占 → 规划失败"。
+   resolution: 0.02
 
-
-
+   # 显式声明三层：静态地图 + 实时激光 + 膨胀。
+   # 注意：原来写 static_map: true 是旧式初始化开关，plugins 写法下不生效，
+   # 已删除；三层是否启用只看下面这个列表。
+   plugins:
+     - {name: static_layer, type: "costmap_2d::StaticLayer"}
+     - {name: obstacle_layer, type: "costmap_2d::ObstacleLayer"}
+     - {name: inflation_layer, type: "costmap_2d::InflationLayer"}

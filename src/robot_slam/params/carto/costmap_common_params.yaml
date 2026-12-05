@@ -1,5 +1,14 @@
-obstacle_range: 1.0
-raytrace_range: 1.5
+# ============================================================================
+# costmap 公共参数：由 move_base.launch.xml 分别 load 到
+# global_costmap / local_costmap 两个命名空间，所以本文件不能写
+# 顶层 global_costmap:/local_costmap: 键。
+#
+# 使用 plugins: 写法（ROS Melodic costmap_2d）后，各层参数必须放进与
+# plugins 里 name 相同的命名空间：
+#   obstacle_layer/  -> obstacle_range、raytrace_range、observation_sources、scan
+#   inflation_layer/ -> inflation_radius、cost_scaling_factor
+# 留在顶层的只属于 Costmap2DROS 本身（footprint、footprint_padding 等）。
+# ============================================================================
 
 # 车体外廓（base_link 为原点，x 向前、y 向左，见 ROS REP-103）：
 # 名义 0.36(长) x 0.30(宽)，取自 URDF 模型。
@@ -14,20 +23,33 @@ footprint: [[-0.18, -0.15], [-0.18, 0.15], [0.18, 0.15], [0.18, -0.15]]
 #robot_radius: 0.17
 
 # 调试余量：在 footprint 基础上再外扩（costmap_2d 的 footprint_padding）。
-# 实车外廓常比 URDF 略大，先统一加 3 cm；它只是保险，不能替代实测——
-# 若实测前/后/左/右超出 ±0.18/±0.15，必须改上面的 footprint 本身。
-# 加 padding 后外接圆半径变成 hypot(0.18+0.03, 0.15+0.03) = 0.277 m，
-# 路线余隙复核要用这个半径：
-#   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 --radius 0.277
-footprint_padding: 0.03
+# 3cm -> 4cm：2 号到 3 号任务点之间是 T 字形临时围挡，静态底图上没有，
+# 全靠实时层；给"看到才反应"的延迟再留 1cm 缓冲。
+# 它只是保险，不能替代实测——实测前/后/左/右超出 ±0.18/±0.15 时必须改 footprint。
+# 加 padding 后外接圆半径 = hypot(0.18+0.04, 0.15+0.04) = 0.291 m，
+# 路线余隙复核要用这个半径（route_check.py 的 --radius 默认值已同步）：
+#   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 --radius 0.291
+footprint_padding: 0.04
 
-# 原 0.0001 等于没有膨胀层，双侧障碍时规划器看不到侧向余量
-inflation_radius: 0.28
+# ---------------- 实时障碍层（对应 plugins 里的 name: obstacle_layer）----------------
+obstacle_layer:
+  # 1.0/1.5 -> 2.5/3.0：原值只覆盖车头前方 1m。T 字形围挡在 1.2~2m 外时
+  # 根本不进代价地图，等它进入 1m 内车已经没有减速距离（日志里表现为
+  # "激光 0.21m 仍给 0.10m/s 前进"）。
+  obstacle_range: 2.5
+  raytrace_range: 3.0
+  observation_sources: scan
+  scan: {sensor_frame: laser_link, data_type: LaserScan, topic: scan_filtered,
+         marking: true, clearing: true,
+         min_obstacle_height: 0.0, max_obstacle_height: 2.0}
 
-# 注意：1.0 时膨胀区代价衰减很慢，0.13 m 外仍约 221/252。
-# 若窄通道出现"能过但绕远/犹豫"，可先把它调到 3.0 再试。
-cost_scaling_factor: 1.0
-
-map_type: costmap
-observation_sources: scan
-scan: {sensor_frame: laser_link, data_type: LaserScan, topic: scan_filtered, marking: true, clearing: true}
+# ---------------- 膨胀层（对应 plugins 里的 name: inflation_layer）----------------
+inflation_layer:
+  # 保留 0.28m。它大于内切圆 0.19m（min(0.18,0.15)+0.04），能保证车身不进入障碍；
+  # 但略小于含 padding 的外接圆 0.291m —— 若要求"整圈都留 4cm 余量"，
+  # 这里应提到 0.30。先按现场实测再定。
+  inflation_radius: 0.28
+  # 1.0 -> 3.0：1.0 时膨胀代价衰减太慢（0.13m 外仍约 221/252），规划器对
+  # 近处临时挡板几乎不敏感；3.0 让代价在 0.1~0.2m 内快速下降，靠近挡板
+  # 罚分明显，DWA 更愿意绕而不是贴着挤过去。
+  cost_scaling_factor: 3.0

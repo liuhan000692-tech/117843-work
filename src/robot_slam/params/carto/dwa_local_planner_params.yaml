@@ -69,9 +69,16 @@ DWAPlannerROS:
   controller_frequency: 10.0
 
 # Trajectory Scoring Parameters
-  path_distance_bias: 32.0
-  goal_distance_bias: 24.0
-  occdist_scale: 0.03
+  # 跟随原路径的权重：32 -> 20。原值过强，DWA 宁可贴着原路径挤过临时挡板，
+  # 也不愿偏离路径绕行。
+  path_distance_bias: 20.0
+  # 朝目标推进的权重：24 -> 20，与 path 权重接近，避免"贴着旧路径冲向挡板"。
+  goal_distance_bias: 20.0
+  # 障碍代价权重：0.03 -> 0.5。0.03 时障碍代价几乎不影响打分，这是
+  # "激光 0.21m 仍给 0.10m/s 前进"的直接原因之一；0.5 让贴障轨迹被明显罚分。
+  # 注意这是较大的跨度：若窄通道出现"能过却不敢过/原地犹豫"，先回调到 0.2，
+  # 配合 costmap 的 cost_scaling_factor 3.0 一起看。
+  occdist_scale: 0.5
   forward_point_distance: 0.325
   stop_time_buffer: 0.2
   # 注意：max_vel_x=0.10 时速度到不了 scaling_speed(0.25)，速度缩放在低速段
