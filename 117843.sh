@@ -28,7 +28,8 @@ case "$MODE" in
     fi
     ;;
   help|-h|--help)
-    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    # 按注释块自适应（原来写死 2,17p，新增一行用法后会把 set -u / WORKSPACE 也打出来）
+    awk 'NR > 1 && /^set -u$/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"
     exit 0
     ;;
   *)
