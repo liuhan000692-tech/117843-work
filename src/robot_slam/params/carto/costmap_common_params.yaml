@@ -23,20 +23,25 @@ footprint: [[-0.18, -0.15], [-0.18, 0.15], [0.18, 0.15], [0.18, -0.15]]
 #robot_radius: 0.17
 
 # 调试余量：在 footprint 基础上再外扩（costmap_2d 的 footprint_padding）。
-# 3cm -> 4cm：2 号到 3 号任务点之间是 T 字形临时围挡，静态底图上没有，
-# 全靠实时层；给"看到才反应"的延迟再留 1cm 缓冲。
-# 它只是保险，不能替代实测——实测前/后/左/右超出 ±0.18/±0.15 时必须改 footprint。
-# 加 padding 后外接圆半径 = hypot(0.18+0.04, 0.15+0.04) = 0.291 m，
-# 路线余隙复核要用这个半径（route_check.py 的 --radius 默认值已同步）：
-#   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 --radius 0.291
-footprint_padding: 0.04
+# 4cm -> 1.5cm：上一轮把余量加大到 4cm 后，有效车宽 = 0.30 + 2×0.04 = 0.38m，
+# 再叠加内切圆 0.19m，窄通道（净宽约 0.39m）两侧全被内切区吃掉，全局规划
+# 直接 Failed to get a plan、车纹丝不动。降到 1.5cm 后：
+#   有效车宽 0.30 + 2×0.015 = 0.33m < 0.39m 通道净宽（两侧各留约 1.5cm）
+#   内切半径 0.15 + 0.015   = 0.165m
+#   外接半径 hypot(0.18+0.015, 0.15+0.015) = 0.255m
+# 代价是撞板余量变小：若实测外廓确实超出 ±0.18/±0.15，必须改上面的 footprint
+# 本身，而不是靠 padding 补——padding 只该覆盖"测不准的几个毫米"。
+# 路线余隙复核要用外接圆 0.255（route_check.py 的 --radius 默认值已同步）：
+#   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 --radius 0.255
+footprint_padding: 0.015
 
 # ---------------- 实时障碍层（对应 plugins 里的 name: obstacle_layer）----------------
 obstacle_layer:
-  # 1.0/1.5 -> 2.5/3.0：原值只覆盖车头前方 1m。T 字形围挡在 1.2~2m 外时
-  # 根本不进代价地图，等它进入 1m 内车已经没有减速距离（日志里表现为
-  # "激光 0.21m 仍给 0.10m/s 前进"）。
-  obstacle_range: 2.5
+  # 1.0/1.5 -> 2.5/3.0 -> 2.0/3.0：2.5m 时标记过远，窄通道里会把通道两侧
+  # 墙体/挡板的点铺得更满，配合大膨胀区更容易把通道判死；2.0m 仍覆盖
+  # "车头 2m 内出现的临时围挡"，又不会把远处噪声一并计入。
+  # raytrace 保持 3.0：清除射线要略长于标记距离，避免旧挡板痕迹擦不掉。
+  obstacle_range: 2.0
   raytrace_range: 3.0
   observation_sources: scan
   scan: {sensor_frame: laser_link, data_type: LaserScan, topic: scan_filtered,
@@ -45,11 +50,13 @@ obstacle_layer:
 
 # ---------------- 膨胀层（对应 plugins 里的 name: inflation_layer）----------------
 inflation_layer:
-  # 保留 0.28m。它大于内切圆 0.19m（min(0.18,0.15)+0.04），能保证车身不进入障碍；
-  # 但略小于含 padding 的外接圆 0.291m —— 若要求"整圈都留 4cm 余量"，
-  # 这里应提到 0.30。先按现场实测再定。
-  inflation_radius: 0.28
-  # 1.0 -> 3.0：1.0 时膨胀代价衰减太慢（0.13m 外仍约 221/252），规划器对
-  # 近处临时挡板几乎不敏感；3.0 让代价在 0.1~0.2m 内快速下降，靠近挡板
-  # 罚分明显，DWA 更愿意绕而不是贴着挤过去。
-  cost_scaling_factor: 3.0
+  # 0.28 -> 0.24：0.28 时膨胀区已经把 0.39m 宽的窄通道从两侧各吃掉 0.14m，
+  # 通道中心只剩 0.11m 余量；降到 0.24 后中心余量约 0.15m，且仍大于内切圆
+  # 0.165m，能保证车身不进入障碍。
+  # 注意：0.24 略小于外接圆 0.255m，即"车角"方向没有额外膨胀余量，
+  # 车角安全靠 footprint 本身（见文件顶部说明）。
+  inflation_radius: 0.24
+  # 3.0 -> 5.0：衰减更快，通道中心格的膨胀代价从"几乎等于内切"降到可用区间，
+  # 避免全局规划把整条窄通道当作高代价区域而绕远/报失败。
+  # 代价：贴障罚分范围变窄，靠近挡板时更需要 DWA 的 occdist_scale 配合。
+  cost_scaling_factor: 5.0

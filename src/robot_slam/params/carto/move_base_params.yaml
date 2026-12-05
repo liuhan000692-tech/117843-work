@@ -4,11 +4,10 @@ controller_frequency: 10.0
 controller_patience: 15.0
 
 
-# 1.0 -> 3.0 Hz：1 Hz 时，临时挡板（T 字形围挡）进入代价地图后要等最多 1s
-# 才重算全局路径，这段时间 DWA 仍按旧路径往前推，表现就是"直撞"。
-# 3 Hz 让全局路径跟随实时障碍更新；代价是 DWA 的防振荡状态会被更频繁重置，
-# 若出现"原地犹豫/小幅来回"，先降到 2.0 观察，再决定是否回到 1.0。
-planner_frequency: 3.0
+# 1.0 -> 3.0 -> 2.0 Hz：1 Hz 时临时挡板进图后最多 1s 才重算路径，DWA 仍按
+# 旧路径往前推（"直撞"）；但 3 Hz 重算太频繁，会把 DWA 的防振荡状态反复
+# 重置，窄通道里更容易出现"来回摆/不动"。2 Hz 在响应速度与稳定性之间折中。
+planner_frequency: 2.0
 planner_patience: 5.0
 
 oscillation_timeout: 10.0
