@@ -4,6 +4,7 @@
 #
 # 用法：
 #   ./117843.sh            已知地图导航 + 完整巡检任务（默认，推荐）
+#   ./117843.sh template1 x,y heading   模板 1 东向路线，传入实测格网原点与朝向（度）
 #   ./117843.sh map        仅建图（gmapping），不启动 amcl / move_base
 #   ./117843.sh check      定位自检：起底盘/导航/RViz，并跑激光-地图贴合度检查
 #   ./117843.sh help       显示本帮助
@@ -19,12 +20,19 @@ TAB_COUNT=0
 
 case "$MODE" in
   nav|map|check) ;;
+  template1)
+    number='[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)'
+    if [[ $# -ne 3 || ! ${2:-} =~ ^${number},${number}$ || ! ${3:-} =~ ^${number}$ ]]; then
+      echo "用法: $0 template1 x,y heading（1 号格中心的 map 坐标，1→10 的 map 朝向，单位为度）" >&2
+      exit 2
+    fi
+    ;;
   help|-h|--help)
     sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
   *)
-    echo "未知模式: $MODE（可选: nav / map）" >&2
+    echo "未知模式: $MODE（可选: nav / template1 / map / check）" >&2
     exit 2
     ;;
 esac
@@ -146,5 +154,9 @@ start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/
 #   export MISSION_ARGS="_start_kick:=0"           起步段默认已关闭（源码默认 0）；
 #                                                  写 0.6 才恢复"先直行一小段"
 MISSION_ARGS="${MISSION_ARGS:-}"
+if [ "$MODE" = "template1" ]; then
+  MISSION_ARGS="$MISSION_ARGS _template1_east_route:=true _grid_origin:=$2 _grid_heading:=$3"
+  echo "模板 1 东向路线: $WORKSPACE/LZR_run.py，格网原点=$2，朝向=$3°"
+fi
 start_tab "mission"   "sleep 12; $SRC; python3 $WORKSPACE/LZR_run.py $MISSION_ARGS"
 start_tab "wakeup"    "sleep 13; $SRC; cd $WORKSPACE/src/robot_slam/scripts && python3 start.py"

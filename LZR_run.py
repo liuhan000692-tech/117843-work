@@ -113,6 +113,7 @@ GRID_CELLS = {
 # 模板 1 的右侧路线候选。格号和车头角度均使用赛场坐标。
 # 第 15 格是离开第 14 格的东向出口，后两点须按现场代价图验证。
 TEMPLATE1_EAST_VIA = [(15, 90.0), (24, 0.0), (35, 0.0)]
+TEMPLATE1_MAX_WEST_DRIFT = 0.08
 
 # ==================== 中转点（分段绕行） ====================
 # 用途：把"大角度起步 + 长距离绕行"拆成几段短距离直行，避免 DWA 在窄处
@@ -542,7 +543,7 @@ class NavigationDemo(object):
             westward = max((start[0] - p.pose.position.x) * ex
                            + (start[1] - p.pose.position.y) * ey for p in poses)
             # 容许少量栅格与定位误差，挡住绕回旧西侧通道的路线。
-            if westward > 0.08:
+            if westward > TEMPLATE1_MAX_WEST_DRIFT:
                 return 'blocked', '东向出口预规划先向西绕 %.2fm' % westward
         length = sum(hypot(b.pose.position.x - a.pose.position.x,
                            b.pose.position.y - a.pose.position.y)
@@ -574,7 +575,7 @@ class NavigationDemo(object):
                          index, goal_cost)
 
     def _check_transit_chain(self, index, start, waypoints):
-        """逐段用全局代价地图验证中转链，返回"可通的前缀"；首段就不通返回 None。"""
+        """仅返回能连接到最终目标的中转前缀。"""
         current = start
         passed = []
         for i, wp in enumerate(waypoints):
@@ -596,8 +597,9 @@ class NavigationDemo(object):
             rospy.loginfo('[Navi] goals[%s] 中转链末端到目标可解：%s', index, info)
         else:
             rospy.logwarn('[Navi] goals[%s] 最后一个已通中转点 (%.2f, %.2f) 到目标'
-                          '仍无解（%s：%s），先走到该点再重新判路',
+                          '仍无解（%s：%s），跳过这个中转前缀',
                           index, current[0], current[1], state, info)
+            return None
         return passed
 
     def _cell_value(self, x, y):
@@ -1004,7 +1006,7 @@ class NavigationDemo(object):
                           'goal_accuracy.py 复核，再判断下一段从什么姿态出发')
 
     # ------------------- 导航到目标点 -------------------
-    def goto(self, p, timeout=None, param_name='_goal_timeout'):
+    def goto(self, p, timeout=None, param_name='_goal_timeout', east_departure=None):
         """导航到 [x, y, yaw]；成功返回 True，超时/失败/取消返回 False。
 
         param_name 只用于超时建议文案：直连段由 _goal_timeout 控制，
@@ -1028,7 +1030,12 @@ class NavigationDemo(object):
         self.move_base.send_goal(
             goal, self._done_cb, self._active_cb, self._feedback_cb)
 
-        finished = self.move_base.wait_for_result(rospy.Duration(timeout))
+        if east_departure is None:
+            finished = self.move_base.wait_for_result(rospy.Duration(timeout))
+        else:
+            finished = self._wait_for_east_departure(timeout, *east_departure)
+            if finished is None:
+                return False
         if not finished:
             # 顺序很重要：先取消并停车，再查位姿/打日志。
             # 反过来时，TF 查询与日志耗时期间旧目标仍在执行，车会继续动。
@@ -1064,6 +1071,30 @@ class NavigationDemo(object):
         # 目标已带朝向，move_base 会自己收敛；此处不再额外补转
         return True
 
+    def _wait_for_east_departure(self, timeout, start, east_axis):
+        """监视到 15 号格的实际位移。None 表示已取消，False 表示超时。"""
+        deadline = rospy.get_time() + timeout
+        while not rospy.is_shutdown():
+            remaining = deadline - rospy.get_time()
+            if remaining <= 0:
+                return False
+            if self.move_base.wait_for_result(rospy.Duration(min(remaining, 0.15))):
+                return True
+            pose, _, _ = self._current_pose(max_age=0.5)
+            if pose is None:
+                reason = '失去新鲜定位'
+            else:
+                westward = ((start[0] - pose[0]) * east_axis[0]
+                            + (start[1] - pose[1]) * east_axis[1])
+                if westward <= TEMPLATE1_MAX_WEST_DRIFT:
+                    continue
+                reason = '实测向西偏移 %.2fm' % westward
+            self.move_base.cancel_goal()
+            self.stop_base()
+            rospy.logwarn('[模板1] 东向出口已取消：%s', reason)
+            return None
+        return False
+
     def _goto_template1_second_detection(self, target):
         """模板 1 的 14→44，运动前逐段按实际停车位姿验路。"""
         if self.grid_transform is None:
@@ -1098,7 +1129,8 @@ class NavigationDemo(object):
             rospy.loginfo('[模板1] 到 %d 号格 %s 有全局路径（%s）', cell, goal, detail)
             if i < len(via):
                 arrived = self.goto(goal, timeout=self.transit_timeout,
-                                    param_name='_transit_timeout')
+                                    param_name='_transit_timeout',
+                                    east_departure=(start, east_axis) if i == 0 else None)
             else:
                 arrived = self.goto(goal)
             if not arrived:
@@ -1115,8 +1147,8 @@ class NavigationDemo(object):
         Global Costmap），poses 为空就在发目标前判掉：
 
           * 直连可解            -> 直接 goto（跳过中转，省时间）
-          * 直连无解、中转链可解 -> 依次走可通的中转前缀，末段再判路
-          * 直连无解、首段就无解 -> 返回 False，并打印起点/中点/终点代价，
+          * 直连无解、中转链可解 -> 依次走可通且能连接目标的中转段
+          * 直连无解、中转链无解 -> 返回 False，并打印起点/中点/终点代价，
                                     等现场清障或改 _grid_origin 重标定
           * make_plan 服务不在   -> 回退旧的静态 /map 判据（_transit_needed）
 
@@ -1162,7 +1194,7 @@ class NavigationDemo(object):
         else:
             chain = self._check_transit_chain(index, start, waypoints)
             if chain is None:
-                rospy.logerr('[Navi] goals[%s] 中转链首段在全局代价地图上就无解，'
+                rospy.logerr('[Navi] goals[%s] 中转链未获得到目标的有效路径，'
                              '不再发目标：先确认挡板位置/换通道入口，或用 '
                              'route_check.py 复核中转点', index)
                 return False
@@ -1330,6 +1362,11 @@ def main():
     rospy.init_node('navigation_demo')
     rospy.loginfo('导航节点初始化成功，等待语音唤醒信号...')
     navi = NavigationDemo()
+    if navi.template1_east_route and navi.grid_transform is None:
+        rospy.logfatal('[模板1] 格网标定无效，未启动语音任务。请核对 _grid_origin 和 _grid_heading')
+        return
+    rospy.loginfo('[启动] 主控 %s，模板1东向路线=%s', os.path.abspath(__file__),
+                  '启用' if navi.template1_east_route else '关闭')
     rospy.Subscriber('/start_mission', String, navi.start_mission_callback)
     rospy.spin()
 
