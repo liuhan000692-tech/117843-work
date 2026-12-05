@@ -13,8 +13,8 @@
   python3 route_check.py --from 10 --to 11
   # 换原图对照（原图保留中央挡板）
   python3 route_check.py --from 10 --to 11 --map src/robot_slam/maps/my_map.yaml
-  # 直接给坐标
-  python3 route_check.py --pos 0.27,1.75 --pos 1.95,3.10
+  # 直接给坐标（检测点 1 格 14 -> 检测点 2 格 44）
+  python3 route_check.py --pos 0.4,1.6 --pos 1.6,2.8
   # 只查某一点的余隙（起点能否原地转向）
   python3 route_check.py --at 0.03,0.03
 
