@@ -54,6 +54,7 @@ from std_msgs.msg import String
 sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.abspath(__file__)), 'src', 'robot_slam', 'scripts'))
 from tf_lite import TfBuffer, yaw_of  # noqa: E402
+from run_logger import setup_run_logger, log_calls, log_state  # noqa: E402
 
 from std_srvs.srv import Trigger  # noqa: E402
 
@@ -562,6 +563,7 @@ class NavigationDemo(object):
         p.pose.orientation.w = q[3]
         return p
 
+    @log_calls('debug')                 # 高频（重试/脱困每段都会调），压到 DEBUG
     def _make_plan(self, start, goal, tolerance=0.0, east_axis=None):
         """用"当前全局代价地图"试规划一段，返回 (state, info)。
 
@@ -1049,6 +1051,7 @@ class NavigationDemo(object):
                           'goal_accuracy.py 复核，再判断下一段从什么姿态出发')
 
     # ------------------- 导航到目标点 -------------------
+    @log_calls()
     def goto(self, p, timeout=None, param_name='_goal_timeout', east_departure=None):
         """导航到 [x, y, yaw]；成功返回 True，超时/失败/取消返回 False。
 
@@ -1211,6 +1214,7 @@ class NavigationDemo(object):
         return False
 
     # ------------------- 短距离脱困 -------------------
+    @log_calls()
     def _short_escape(self, target, east_departure=None):
         """前/后/左/右 0.22~0.25m 候选：验轮廓 → 试规划 → 交给 move_base 执行。
 
@@ -1401,6 +1405,7 @@ class NavigationDemo(object):
                 return False
         return True
 
+    @log_calls()
     def goto_via(self, index):
         """优先按"当前全局代价地图"判路，再决定直连还是走中转。
 
@@ -1491,6 +1496,7 @@ class NavigationDemo(object):
         return True
 
     # ------------------- 单检测点任务 -------------------
+    @log_calls()
     def mission(self, point):
         """导航到检测点并识别线索。成功(含无线索)返回 True，导航失败返回 False。"""
         rospy.loginfo('导航到检测点 → goals[%s] = %s', point, GOALS[point])
@@ -1624,8 +1630,36 @@ class NavigationDemo(object):
 
 def main():
     rospy.init_node('navigation_demo')
+
+    # 每次运行一个独立日志文件（logs/run_<时间戳>_p<pid>.log），
+    # 单文件按 ~log_max_mb 轮转，跨运行按 ~log_keep_days/~log_max_files 清理。
+    # 参数：_log_dir（默认 <仓库>/logs）、_log_level=debug|info|warn|error、
+    #       _log_max_mb=5、_log_backup_count=3、_log_keep_days=7、
+    #       _log_max_files=30、_log_console=false（roslaunch 已负责屏幕输出）
+    setup_run_logger(
+        base_dir=os.path.dirname(os.path.abspath(__file__)),
+        log_dir=rospy.get_param('~log_dir', ''),
+        level=rospy.get_param('~log_level', 'info'),
+        max_bytes=int(float(rospy.get_param('~log_max_mb', 5.0)) * 1024 * 1024),
+        backup_count=int(rospy.get_param('~log_backup_count', 3)),
+        keep_days=float(rospy.get_param('~log_keep_days', 7.0)),
+        max_files=int(rospy.get_param('~log_max_files', 30)),
+        console=bool(rospy.get_param('~log_console', False)),
+        node='navigation_demo')
+
     rospy.loginfo('导航节点初始化成功，等待语音唤醒信号...')
     navi = NavigationDemo()
+    log_state('导航参数',
+              goal_timeout=navi.goal_timeout,
+              transit_timeout=navi.transit_timeout,
+              enable_transit=navi.enable_transit,
+              template1_east_route=navi.template1_east_route,
+              grid_origin=navi.grid_origin or '(未标定)',
+              grid_heading=navi.grid_heading,
+              detect_backoff=navi.detect_backoff,
+              start_kick=navi.start_kick,
+              min_turn_clearance=navi.min_turn_clearance,
+              xy_tol=navi.xy_tol, yaw_tol=navi.yaw_tol)
     if navi.template1_east_route and navi.grid_transform is None:
         rospy.logfatal('[模板1] 格网标定无效，未启动语音任务。请核对 _grid_origin 和 _grid_heading')
         return
