@@ -27,7 +27,9 @@ recovery_behavior_enabled: true
 #   现场出现过"贴挡板后规划失败、停车、1.0 rad/s 原地旋转"，日志无法区分
 #   是前进时擦到挡板，还是恢复旋转时车角扫到它。关掉整圈旋转后，卡住就停在
 #   原地，能直接量出停点与挡板端头的净空（配合 check_costmap_obstacle.py）。
-# 恢复整套巡检前必须改回 true，否则卡死后没有任何脱困动作。
+# 注意 false 只停用整圈旋转：清障恢复(clear_costmap)与 DWA 正常转向仍然有效，
+# 所以不是"完全无脱困能力"。是否改回 true 按现场验证结果决定，不必机械改回；
+# 临时切换可以用 rosparam set /move_base/clearing_rotation_allowed true。
 # 判据看 /move_base/recovery_status（nav-log 标签页会直接打印 rotate_recovery）。
 clearing_rotation_allowed: false
 

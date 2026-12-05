@@ -78,15 +78,21 @@ def load_map(yaml_path):
 
 
 def region_slice(img, res, origin, x0, y0, x1, y1):
+    """返回 (裁剪后的 region, 是否被裁剪, 未裁剪的原始 region)。
+
+    region = (r0, r1, c0, c1)；空区域时 r1<=r0 或 c1<=c0，调用方必须拒绝。
+    """
     h, w = img.shape
     cols = sorted([int((x0 - origin[0]) / res), int((x1 - origin[0]) / res)])
     rows = sorted([h - 1 - int((y1 - origin[1]) / res),
                    h - 1 - int((y0 - origin[1]) / res)])
-    c0 = max(0, min(cols[0], w))
-    c1 = max(0, min(cols[1] + 1, w))
-    r0 = max(0, min(rows[0], h))
-    r1 = max(0, min(rows[1] + 1, h))
-    return r0, r1, c0, c1
+    raw = (rows[0], rows[1] + 1, cols[0], cols[1] + 1)
+    r0 = max(0, min(raw[0], h))
+    r1 = max(0, min(raw[1], h))
+    c0 = max(0, min(raw[2], w))
+    c1 = max(0, min(raw[3], w))
+    clipped = (r0, r1, c0, c1) != raw
+    return (r0, r1, c0, c1), clipped, raw
 
 
 def report(img, region):
@@ -140,10 +146,24 @@ def main():
     print('地图文件: %s' % image)
     print('  尺寸 %dx%d @ %.3f m/px, origin=[%.2f, %.2f]'
           % (img.shape[1], img.shape[0], res, origin[0], origin[1]))
-    region = region_slice(img, res, origin, args.x0, args.y0, args.x1, args.y1)
+    region, clipped, raw = region_slice(
+        img, res, origin, args.x0, args.y0, args.x1, args.y1)
     print('矩形 x[%.2f, %.2f] y[%.2f, %.2f] -> 行[%d:%d] 列[%d:%d]'
           % (args.x0, args.x1, args.y0, args.y1,
              region[0], region[1], region[2], region[3]))
+    if region[1] <= region[0] or region[3] <= region[2]:
+        print('[错误] 矩形完全落在 %dx%d 的地图之外（请求 行[%d:%d] 列[%d:%d]），'
+              '未写入任何内容' % (img.shape[1], img.shape[0],
+                                  raw[0], raw[1], raw[2], raw[3]))
+        print('       地图覆盖 x[%.2f, %.2f] y[%.2f, %.2f]'
+              % (origin[0], origin[0] + img.shape[1] * res,
+                 origin[1], origin[1] + img.shape[0] * res))
+        return 2
+    if clipped:
+        print('  [警告] 矩形部分越界，实际只处理 行[%d:%d] 列[%d:%d]'
+              '（请求 行[%d:%d] 列[%d:%d]），越界部分被裁掉'
+              % (region[0], region[1], region[2], region[3],
+                 raw[0], raw[1], raw[2], raw[3]))
     occ, total = report(img, region)
 
     if not (args.clear or args.mark):

@@ -3,10 +3,13 @@ DWAPlannerROS:
 # Robot Configuration Parameters
   # 低速对照第二档：0.15 -> 0.10 m/s（与 max_vel_trans 同步下调）。
   # 依据：goals[11] 段现场记录"前方激光 0.21 m 时仍下发 0.10 m/s 前进"，
-  # 随后规划失败、停车、1.0 rad/s 原地旋转恢复。降速到 0.10 后，同样的
-  # 0.1 s 控制周期内位移只有 1 cm，配合 footprint_padding 3 cm 才有余量
-  # 在撞到前停下；同时把 max_vel_theta 2.0 -> 0.8，减小转弯时的角速度甩尾。
-  # 注意：这仍是"撞前减速"，不能替代"挡板进静态地图"（见 LZR_run.py 的
+  # 随后规划失败、停车、1.0 rad/s 原地旋转恢复。同时把 max_vel_theta
+  # 2.0 -> 0.8，减小转弯时的角速度甩尾。
+  # 注意：0.10 m/s × 0.1 s = 1 cm 只是理想控制周期内的指令位移，不代表
+  # 实际停车距离——后者还取决于激光/代价地图更新延迟、滚动窗刷新与底盘制动。
+  # 必须在单段试车中用 goal_accuracy.py 量出真实停车距离（以及停车后车角
+  # 到挡板的净空），不能拿 1 cm 当余量。
+  # 这仍是"撞前减速"，不能替代"挡板进静态地图"（见 LZR_run.py 的
   # TRANSIT_CORRIDOR 注释与 map_region_tool.py --mark）。
   # 改这里后必须重启 navigation.launch 才生效，并先用
   #   rosparam get /move_base/DWAPlannerROS/max_vel_x

@@ -17,7 +17,8 @@ Author:Zachary
   * 需要绕行的路段走 TRANSIT 表的中转点（goto_via），每段单独计时；出口段
     失败就取消目标、停车、记录位姿偏差并放弃该目标，不再改发远端目标。
   * 中转点只对"底图上确实被挡"的路段生效（TRANSIT_GATE 判据格 +
-    TRANSIT_CORRIDOR 直连走廊采样）：底图把挡板擦掉后会自动直连；反过来，
+    TRANSIT_CORRIDOR 直连走廊体素遍历，含 ±0.18m 带宽、未知格/出图保守判挡）：
+    底图把挡板擦掉后会自动直连；反过来，
     现场还有挡板就必须加载补写过挡板的底图（my_map2_with_barriers.yaml），
     否则静态地图看不见它，只能等局部代价地图事后避让，撞点必然慢半拍。
   * 任务开始前读 /amcl_pose 与 /map 计算起点余隙：小于车体外接半径(默认
@@ -31,7 +32,7 @@ import rospy
 import sys
 from actionlib_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
-from math import atan2, cos, degrees, hypot, pi, sin
+from math import atan2, cos, degrees, floor, hypot, pi, sin
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import String
@@ -94,13 +95,28 @@ GOALS = [
 #   * 第一点朝向取 -45°，与下一段 (0.30,1.30)->(0.76,0.84) 的方向一致，
 #     让车在该点就对准下一段，避免"到点后再原地转 45°"；
 #   * 第二点保留 0°，接后面向东的路线；
-#   * 之后沿南侧通道东行、再北上东侧通道，全程最小余隙 0.24m（> 车体外接
-#     半径 0.234m），五段中转均为 0.3~1.6m 的短直行，合计约 5.1m。
+#   * 之后沿南侧通道东行、再北上东侧通道，五段中转均为 0.3~1.6m 的短直行，
+#     合计约 5.1m。
 #
-# 复核命令（两份地图都查一遍）：
+# 用含 padding 的外接圆 0.277m 逐段复核（route_check.py --pos 每段一次）：
+#   0.30,1.30 -> 0.76,0.84   余隙 0.297m  OK
+#   0.76,0.84 -> 2.24,0.84   余隙 0.260m  ← 低于 0.277m，判为被挡
+#   2.24,0.84 -> 2.38,1.12   余隙 0.242m  ← 同样低于
+#   2.38,1.12 -> 2.38,2.70   余隙 0.280m  贴边（仅多 3mm）
+#   2.38,2.70 -> 1.95,3.10   余隙 0.281m  贴边
+# 南侧通道净宽约 0.52m，而 2×0.277=0.554m —— 按新半径这条通道实际走不通，
+# 不是坐标微调能解决的。现场三选一后再改这张表：
+#   a) 换路线：从挡板北侧绕（先用 route_check.py --from 10 --to 11 看备选折点）；
+#   b) 核实 padding：若实测外廓确实小于名义值，把 footprint 改小，
+#      再把 route_check 的 --radius 同步改小后重算；
+#   c) 接受低速贴边通过：必须先量出实际车角净空，不能用 0.242m 的静态值当结论。
+#
+# 复核命令（两份地图都查一遍，半径按含 padding 的外接圆）：
 #   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 --emit
 #   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 \
 #           --map src/robot_slam/maps/my_map2.yaml
+#   python3 src/robot_slam/scripts/route_check.py --from 10 --to 11 \
+#           --map src/robot_slam/maps/my_map2_with_barriers.yaml --radius 0.277
 # 注意：这条绕行是为 my_map.yaml（中央挡板还在）准备的。用 my_map2.yaml 时
 # 挡板已从图上擦除，10->11 直连只有 2.16m、最小余隙 0.42m，绕行是多余的。
 # 程序会自动判断：见下方 TRANSIT_GATE，地图上检测不到挡板就直接直连。
@@ -116,8 +132,10 @@ TRANSIT = {
 }
 
 # 绕行前提判定（两条互补，任一命中就走中转）：
-#   1) TRANSIT_CORRIDOR：沿"起点 -> 目标"直连中心线每 0.05 m 采一格，任何一格
-#      被静态地图占用，就说明直连被挡。它不依赖固定坐标，挡板挪了位置也能判到；
+#   1) TRANSIT_CORRIDOR：从"当前定位（无位姿时退回 GOALS[起点]）"到目标的连线，
+#      遍历线上所有相交栅格（Amanatides-Woo 体素遍历，不按步长跳格），并按
+#      车体半宽 + footprint_padding 做 ±0.18m 带宽检查。任何一格被占用、
+#      或出现未知格/出图，都按"直连不可用"处理；
 #   2) TRANSIT_GATE：显式采样点，补走廊判据可能漏掉的薄板端头/底座。
 #
 # 关键前提是"挡板必须在静态地图上"。my_map2.yaml 把挡板擦掉了，此时两条判据
@@ -129,6 +147,12 @@ TRANSIT = {
 TRANSIT_CORRIDOR = {
     11: (10, 11),    # 检测点4 -> 检测点3 的直连走廊
 }
+
+# 走廊带宽半宽：车体半宽 0.15 + footprint_padding 0.03 = 0.18m。
+# 改 footprint 或 footprint_padding 时必须同步这里。
+CORRIDOR_HALF_WIDTH = 0.18
+# 位姿新鲜度：超过该秒数就退回 GOALS 里的起点坐标，避免用陈旧定位判路线
+CORRIDOR_POSE_MAX_AGE = 2.0
 
 TRANSIT_GATE = {
     11: [(0.95, 2.28), (1.20, 2.30), (1.50, 2.30)],
@@ -320,25 +344,101 @@ class NavigationDemo(object):
         value = self._cell_value(x, y)
         return value is not None and value >= 50
 
-    def _corridor_blocked(self, pair, step=0.05):
-        """直连走廊采样：返回线路上被占用的点（最多保留全部，用于计数）。"""
-        start, end = pair
-        if not (0 <= start < len(GOALS) and 0 <= end < len(GOALS)):
-            return []
-        x0, y0 = GOALS[start][0], GOALS[start][1]
-        x1, y1 = GOALS[end][0], GOALS[end][1]
-        length = hypot(x1 - x0, y1 - y0)
+    def _line_cells(self, x0, y0, x1, y1):
+        """Amanatides-Woo 体素遍历：返回线段穿过的全部栅格 (row, col)。
+
+        与"按固定步长采样"不同，它保证每一个与线段相交的栅格都被访问到，
+        不会因为步长 0.05m 而跳过 0.02m 的薄挡板格。
+        """
+        arr, res, ox, oy = self.grid
+        height, width = arr.shape
+        gx0, gy0 = (x0 - ox) / res, (y0 - oy) / res
+        gx1, gy1 = (x1 - ox) / res, (y1 - oy) / res
+        col, row = int(floor(gx0)), int(floor(gy0))
+        col_end, row_end = int(floor(gx1)), int(floor(gy1))
+        dx, dy = gx1 - gx0, gy1 - gy0
+        step_c = 1 if dx > 0 else -1
+        step_r = 1 if dy > 0 else -1
+        if abs(dx) < 1e-12:
+            t_max_c = t_delta_c = float('inf')
+        else:
+            t_max_c = ((col + (1 if dx > 0 else 0)) - gx0) / dx
+            t_delta_c = abs(1.0 / dx)
+        if abs(dy) < 1e-12:
+            t_max_r = t_delta_r = float('inf')
+        else:
+            t_max_r = ((row + (1 if dy > 0 else 0)) - gy0) / dy
+            t_delta_r = abs(1.0 / dy)
+
+        cells = [(row, col)]
+        guard = 0
+        limit = 4 * (abs(col_end - col) + abs(row_end - row)) + 64
+        while (row != row_end or col != col_end) and guard < limit:
+            guard += 1
+            if abs(t_max_c - t_max_r) < 1e-12:
+                # 正好穿过格角：两侧邻格都算，避免漏格
+                row += step_r
+                col += step_c
+                t_max_c += t_delta_c
+                t_max_r += t_delta_r
+                cells.append((row - step_r, col))
+                cells.append((row, col - step_c))
+                cells.append((row, col))
+            elif t_max_c < t_max_r:
+                col += step_c
+                t_max_c += t_delta_c
+                cells.append((row, col))
+            else:
+                row += step_r
+                t_max_r += t_delta_r
+                cells.append((row, col))
+            if not (0 <= row < height and 0 <= col < width):
+                # 出了地图就不再沿方向继续（后面的格都是"出图"）
+                break
+        return cells
+
+    def _corridor_check(self, source, target, half_width=None):
+        """直连走廊体检：中心线 ±半宽共 5 条线，遍历各自穿过的所有栅格。
+
+        返回 dict(cells, blocked, unknown, outside)：
+          blocked : 被占用的格中心世界坐标（静态地图 >= 50）
+          unknown : 未知格(-1) 个数
+          outside : 出图格个数
+        """
+        half_width = CORRIDOR_HALF_WIDTH if half_width is None else half_width
+        arr, res, ox, oy = self.grid
+        height, width = arr.shape
+        dx, dy = target[0] - source[0], target[1] - source[1]
+        length = hypot(dx, dy)
         if length < 1e-6:
-            return []
-        count = max(2, int(length / step) + 1)
+            return {'cells': 0, 'blocked': [], 'unknown': 0, 'outside': 0}
+        ux, uy = dx / length, dy / length
+        nx, ny = -uy, ux                       # 左法线
+        offsets = (-half_width, -0.5 * half_width, 0.0,
+                   0.5 * half_width, half_width)
+        seen = set()
         blocked = []
-        for i in range(count):
-            t = i / float(count - 1)
-            x = x0 + (x1 - x0) * t
-            y = y0 + (y1 - y0) * t
-            if self._is_occupied(x, y):
-                blocked.append((x, y))
-        return blocked
+        unknown = 0
+        outside = 0
+        for off in offsets:
+            sx, sy = source[0] + nx * off, source[1] + ny * off
+            ex, ey = target[0] + nx * off, target[1] + ny * off
+            for row, col in self._line_cells(sx, sy, ex, ey):
+                key = (row, col)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if not (0 <= row < height and 0 <= col < width):
+                    outside += 1
+                    continue
+                value = int(arr[row, col])
+                if value >= 50:
+                    blocked.append((ox + (col + 0.5) * res,
+                                    oy + (row + 0.5) * res))
+                elif value < 0:
+                    unknown += 1
+        return {'cells': len(seen), 'blocked': blocked,
+                'unknown': unknown, 'outside': outside}
 
     def _transit_needed(self, index):
         """当前底图上这段路是否真的被挡：被挡 → 绕行；畅通 → 直连。
@@ -362,13 +462,35 @@ class NavigationDemo(object):
                 return True
 
         if corridor:
-            blocked = self._corridor_blocked(corridor)
-            if blocked:
-                x, y = blocked[0]
-                rospy.loginfo('[Navi] 直连走廊被挡 %d 格（首个 (%.2f, %.2f)），'
-                              'goals[%s] 保留中转绕行',
-                              len(blocked), x, y, index)
+            start, end = corridor
+            if not (0 <= end < len(GOALS)):
                 return True
+            if (self.pose is not None and self.pose_time is not None
+                    and rospy.get_time() - self.pose_time <= CORRIDOR_POSE_MAX_AGE):
+                source = (self.pose[0], self.pose[1])
+                origin = '当前位姿(%.2f, %.2f)' % source
+            elif 0 <= start < len(GOALS):
+                source = (GOALS[start][0], GOALS[start][1])
+                origin = 'GOALS[%d]' % start
+            else:
+                return True
+            target = (GOALS[end][0], GOALS[end][1])
+            info = self._corridor_check(source, target)
+            if info['blocked']:
+                x, y = info['blocked'][0]
+                rospy.loginfo('[Navi] 直连走廊(%s→goals[%s])被挡 %d/%d 格'
+                              '（首个 (%.2f, %.2f)），保留中转绕行',
+                              origin, index, len(info['blocked']), info['cells'],
+                              x, y)
+                return True
+            if info['unknown'] or info['outside']:
+                rospy.logwarn('[Navi] 直连走廊(%s→goals[%s])有 %d 个未知格 / '
+                              '%d 格出图，无法确认畅通，按保守策略走中转',
+                              origin, index, info['unknown'], info['outside'])
+                return True
+            rospy.loginfo('[Navi] 直连走廊(%s→goals[%s])畅通：%d 格、'
+                          '带宽 ±%.2fm 内无占用',
+                          origin, index, info['cells'], CORRIDOR_HALF_WIDTH)
 
         rospy.logwarn('[Navi] 判据格与直连走廊全空（当前底图无挡板），'
                       'goals[%s] 跳过 %d 个中转点、直连目标',
