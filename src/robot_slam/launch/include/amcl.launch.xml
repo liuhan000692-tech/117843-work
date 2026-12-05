@@ -23,22 +23,32 @@
     <param name="max_particles" value="2000"/>
     <param name="kld_err" value="0.05"/>
     <param name="kld_z" value="0.99"/>
-    <param name="odom_alpha1" value="0.2"/>
-    <param name="odom_alpha2" value="0.2"/>
+    <!-- 运动模型噪声 0.2 -> 0.1：现场出现 0.33~0.35m 的单帧定位跳变，
+         粒子在大范围撒开后被未建图的临时挡板"误匹配"拉走。噪声减半后
+         粒子云收紧，单次更新的位移假设更接近真实（配合下面更密的更新阈值）。 -->
+    <param name="odom_alpha1" value="0.1"/>
+    <param name="odom_alpha2" value="0.1"/>
     <!-- translation std dev, m -->
-    <param name="odom_alpha3" value="0.2"/>
-    <param name="odom_alpha4" value="0.2"/>
-    <param name="laser_z_hit" value="0.5"/>
+    <param name="odom_alpha3" value="0.1"/>
+    <param name="odom_alpha4" value="0.1"/>
+    <!-- 观测模型：hit 0.5 -> 0.8（真实命中权重更高，收紧对底图的贴合），
+         rand 0.5 -> 0.2（随机杂波权重下调，临时挡板/未建图物体不再被当成
+         "随机噪声以外的真实观测"，从而减少被墙面线索牌以外的点拉偏）。 -->
+    <param name="laser_z_hit" value="0.8"/>
     <param name="laser_z_short" value="0.05"/>
     <param name="laser_z_max" value="0.05"/>
-    <param name="laser_z_rand" value="0.5"/>
+    <param name="laser_z_rand" value="0.2"/>
     <param name="laser_sigma_hit" value="0.2"/>
     <param name="laser_lambda_short" value="0.1"/>
     <param name="laser_model_type" value="likelihood_field"/>
     <!-- <param name="laser_model_type" value="beam"/> -->
     <param name="laser_likelihood_max_dist" value="2.0"/>
-    <param name="update_min_d" value="0.25"/>
-    <param name="update_min_a" value="0.2"/>
+    <!-- 更新阈值 0.25m/0.20rad -> 0.10m/0.10rad：0.25m 才更新一次，意味着
+         车走 0.25m 期间靠里程计外推，一旦更新就"一次性跳"到位移残差处
+         （现场 0.33~0.35m 的跳变多发生在更新时刻）。阈值收紧到 0.10m/0.10rad
+         后每次修正量更小、更密，单帧跳变幅度被摊薄。 -->
+    <param name="update_min_d" value="0.10"/>
+    <param name="update_min_a" value="0.10"/>
     <param name="odom_frame_id" value="odom"/>
     <param name="resample_interval" value="1"/>
     <!-- Increase tolerance because the computer can get quite busy -->
