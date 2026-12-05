@@ -156,6 +156,23 @@ ESCAPE_DETOUR_SLACK = 0.10
 # 车体轮廓（footprint 0.36x0.30 + padding 0.015）：用于候选点的代价采样
 FOOTPRINT_HALF_LEN = 0.195
 FOOTPRINT_HALF_WID = 0.165
+# 代价地图分级。OccupancyGrid.data 是 int8，costmap 的 0~255 直接按位存：
+#   255(未知) -> -1    254(真实障碍) -> -2    253(内切禁行) -> -3
+# 同时兼容某些实现按正数给出 255/254/253 的情况。
+# 关键：膨胀层产生的 0~252 是"贴障代价"，不代表撞上；旧代码把 99 当致命，
+# 会把"车身平行于挡板、车壳仍有空隙"的候选误杀（现场 [脱困] 排除前向 99）。
+COST_INSCRIBED = (-3, 253)
+COST_LETHAL = (-2, 254)
+COST_UNKNOWN = (-1, 255)
+# 膨胀代价达到该值仅作为"余隙偏小"的提示，不参与拒绝
+COST_HIGH = 99
+
+_COST_TEXT = {
+    'inscribed': '压内切禁行区（车身放不下）',
+    'lethal': '扫到真实障碍',
+    'unknown': '经过未知格',
+    'off_map': '越出代价地图',
+}
 
 # ==================== 中转点（分段绕行） ====================
 # 用途：把"大角度起步 + 长距离绕行"拆成几段短距离直行，避免 DWA 在窄处
@@ -287,6 +304,11 @@ class NavigationDemo(object):
         # 现场若 35 号格被挡板占住，直接换格号即可，不必改源码：
         #   _template1_via:="15:90,24:0,36:90"
         self.template1_via = rospy.get_param('~template1_via', '')
+        # 用实测 map 坐标指定入口/通过/转弯点（优先于 _template1_via），格式：
+        #   _template1_route:="0.40,2.00,90; 0.62,2.62,90; 1.25,2.78,90"
+        # 每点 x,y,yaw(度)，分号分隔，不参与格网换算。适合"入口外摆正 →
+        # 沿板平行低速通过 → 板端外再转弯"而格心落点不合适的情况。
+        self.template1_route = rospy.get_param('~template1_route', '')
 
         # 检测点后退：检测点取格心距墙约 0.4m，若相机视野不够或该点被挡板
         # 压住，可沿"相机观察方向的反方向"整体后退这一段距离（默认 0 不改动）：
@@ -636,8 +658,9 @@ class NavigationDemo(object):
         """全局代价地图无解时打印可定位的证据：起点/中点/终点的代价。
 
         截图只能看出"挡板附近有代价区"，真正决定成败的是失败那一刻
-        Global Costmap 上这三个点的值：终点 >=50 说明坐标本身压在挡板/墙上；
-        终点干净而中点高，说明是通道被截断（中转点要换入口）。
+        Global Costmap 上这三个点的值。判读要注意：膨胀层产生的 1~252 只是
+        "离障碍多近的罚分"，只有 253（内切禁行）/254（真实障碍）/255（未知）
+        才代表"这个格不能落脚"；把 99 当压障正是上一版脱困误杀的原因。
         """
         if start is None:
             rospy.logwarn('[Navi] goals[%s] 无可用位姿，无法打印代价分布', index)
@@ -650,11 +673,22 @@ class NavigationDemo(object):
                           index, name, x, y,
                           'n/a（未收到 costmap）' if cost is None else cost)
         goal_cost = self._gcost(target[0], target[1])
-        if goal_cost is not None and goal_cost >= 50:
-            rospy.logerr('[Navi] goals[%s] 终点落在高代价/致命区（cost=%d）：'
-                         '坐标压到挡板或墙。检测点沿相机方向退 0.25~0.40m 再试，'
+        goal_class = self._cost_class(goal_cost)
+        if goal_class in ('lethal', 'inscribed'):
+            rospy.logerr('[Navi] goals[%s] 终点落在%s（cost=%s）：坐标压到挡板/墙。'
+                         '检测点用 _detect_backoff 或 ±0.20m 检测区换点，'
                          '任务点按实地格框重新标定（_grid_origin/_grid_heading）',
-                         index, goal_cost)
+                         index, _COST_TEXT.get(goal_class, goal_class), goal_cost)
+        elif goal_class == 'unknown':
+            rospy.logwarn('[Navi] goals[%s] 终点在未知区（cost=%s）：检查底图覆盖 '
+                          '与 allow_unknown', index, goal_cost)
+        elif goal_class == 'off_map':
+            rospy.logwarn('[Navi] goals[%s] 终点越出代价地图：核对坐标与底图原点',
+                          index)
+        elif goal_cost is not None and goal_cost >= COST_HIGH:
+            rospy.logwarn('[Navi] goals[%s] 终点余隙偏小（膨胀代价 %d，仍可落脚）：'
+                          'DWA 会贴障减速，贴板通过时这是正常值',
+                          index, goal_cost)
 
     def _check_transit_chain(self, index, start, waypoints):
         """仅返回能连接到最终目标的中转前缀。"""
@@ -1253,7 +1287,7 @@ class NavigationDemo(object):
     # ------------------- 短距离脱困 -------------------
     @log_calls()
     def _short_escape(self, target, east_departure=None):
-        """前/后/左/右 0.22~0.25m 候选：验轮廓 → 试规划 → 交给 move_base 执行。
+        """前/后/左/右 0.22~0.25m 候选：验车体扫掠 → 试规划 → 交给 move_base。
 
         返回 True 表示 TF 核对到 >= ESCAPE_MIN_MOVE 的实际位移。
         全程不碰 /cmd_vel，也不用 _drive_for()：速度仍由 DWA 的 max_vel_x 限制。
@@ -1267,26 +1301,31 @@ class NavigationDemo(object):
 
         candidates = self._escape_candidates(start, east_axis)
         if not candidates:
-            rospy.logwarn('[脱困] 前后左右 %d 个候选全被排除（轮廓压障/规划无解/绕远），'
+            rospy.logwarn('[脱困] 前后左右 %d 个候选全被排除（车体扫掠/规划无解/绕远），'
                           '结束本段', 4 * len(ESCAPE_DISTANCES))
             return False
-        rospy.loginfo('[脱困] 起点 (%.2f, %.2f, %.0f°)，可用候选 %d 个',
+        rospy.loginfo('[脱困] 起点 (%.2f, %.2f, %.0f°)，可用候选 %d 个（按余隙降序）',
                       start[0], start[1], start[2], len(candidates))
-        for cand, fp_cost, _length, detail in candidates:
-            rospy.loginfo('[脱困] 试执行 (%s)：轮廓最大代价 %d、全局路径 %s',
-                          ', '.join('%.2f' % v for v in cand), fp_cost, detail)
+        for cand, clearance, _length, detail in candidates:
+            rospy.loginfo('[脱困] 试执行 (%s)：最近障碍 %.2fm、全局路径 %s',
+                          ', '.join('%.2f' % v for v in cand),
+                          9.99 if clearance is None else clearance, detail)
             if self._execute_escape(start, cand):
                 return True
             rospy.logwarn('[脱困] 该候选位移不足，换下一个')
         return False
 
     def _escape_candidates(self, start, east_axis=None):
-        """生成并筛选脱困候选，返回 [(点, 轮廓最大代价, 路径长, 说明)]。
+        """生成并筛选脱困候选，返回 [(点, 最近障碍距离, 路径长, 说明)]。
 
-        筛选顺序：轮廓采样无致命代价 → make_plan 有解 → 路径长不超
-        2×直线+0.10（排除明显绕远）。排序：先比轮廓最大代价（余隙大优先），
-        再比路径长。模板 1 的 14→15 段（east_axis 非 None）排除任何向西超过
-        TEMPLATE1_MAX_WEST_DRIFT 的候选，否则执行后立刻触发西偏保护。
+        与旧实现的区别（旧版把膨胀代价 >=99 当"压障"，会把车壳平行贴板、
+        实际仍有空隙的候选误杀——现场出现过 [脱困] 排除前向 99）：
+          1) 车体中心只查"内切禁行/真实障碍/未知"（253/254/255），
+             膨胀代价 1~252 不再是否决项；
+          2) 轮廓四角/四边中点只查真实障碍、未知格、出图；
+          3) 从起点到候选点按 5cm 插值做车体扫掠，避免"落点合法但沿途擦板"；
+          4) 仍用 make_plan 排除无解与绕远，最后按最近障碍距离降序（余隙大优先）。
+        模板 1 的 14→15 段（east_axis 非 None）排除向西超限的候选。
         """
         yaw = radians(start[2])
         ux, uy = cos(yaw), sin(yaw)
@@ -1303,16 +1342,12 @@ class NavigationDemo(object):
                         rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：会触发东向保护',
                                       name, cx, cy)
                         continue
-                fp_cost = self._footprint_cost(cx, cy, start[2])
-                if fp_cost is None:
-                    rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：轮廓采样出图',
-                                  name, cx, cy)
-                    continue
-                if fp_cost >= 99:
-                    rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：轮廓压致命/内切区'
-                                  '（代价 %d）', name, cx, cy, fp_cost)
-                    continue
                 goal = (cx, cy, start[2])
+                status, clearance = self._sweep_status(start, goal)
+                if status != 'ok':
+                    rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：车体扫掠%s',
+                                  name, cx, cy, _COST_TEXT.get(status, status))
+                    continue
                 state, detail = self._make_plan(start, goal)
                 if state != 'ok':
                     rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：试规划 %s（%s）',
@@ -1324,28 +1359,108 @@ class NavigationDemo(object):
                     rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：明显绕远（%s，'
                                   '直线 %.2fm）', name, cx, cy, detail, dist)
                     continue
-                out.append((goal, fp_cost, length, detail))
-        out.sort(key=lambda item: (item[1],
+                out.append((goal, clearance, length, detail))
+        # 余隙大优先；clearance 为 None（无代价图）时排末尾
+        out.sort(key=lambda item: (-(item[1] if item[1] is not None else -9.9),
                                    item[2] if item[2] is not None else 9.9))
         return out
 
-    def _footprint_cost(self, x, y, yaw_deg):
-        """候选点上车体轮廓（footprint + padding）各采样点的全局代价最大值。
+    @staticmethod
+    def _cost_class(cost):
+        """代价地图原始值 -> ok / unknown / lethal / inscribed / off_map。"""
+        if cost is None:
+            return 'off_map'
+        if cost in COST_INSCRIBED:
+            return 'inscribed'
+        if cost in COST_LETHAL:
+            return 'lethal'
+        if cost in COST_UNKNOWN:
+            return 'unknown'
+        return 'ok'
 
-        轮廓按 3×3 采样：四角、四边中点、中心。出图/代价图未就绪返回 None。
+    def _footprint_samples(self, x, y, yaw_deg):
+        """车体多边形内部网格采样（步长 = 代价栅格），覆盖整块车身。
+
+        只采 8 个边界点会漏掉"薄板正好落在两个采样点之间"的情况
+        （实测：4cm 竖板可整块穿过 0.195m 长的车体边而不被任何顶点命中），
+        所以按栅格步长铺满，含 padding 后的 0.39×0.33 车身约 21×18 点。
         """
+        res = self.gcost[1] if self.gcost is not None else 0.02
         c, s = cos(radians(yaw_deg)), sin(radians(yaw_deg))
-        samples = [(x, y)]
-        for fl in (-1, 0, 1):
-            for fw in (-1, 0, 1):
-                if fl == 0 and fw == 0:
-                    continue
-                bl, bw = fl * FOOTPRINT_HALF_LEN, fw * FOOTPRINT_HALF_WID
-                samples.append((x + bl * c - bw * s, y + bl * s + bw * c))
-        costs = [self._gcost(px, py) for px, py in samples]
-        if any(v is None for v in costs):
+        nl = max(1, int(np.ceil(2 * FOOTPRINT_HALF_LEN / res)))
+        nw = max(1, int(np.ceil(2 * FOOTPRINT_HALF_WID / res)))
+        points = []
+        for i in range(nl + 1):
+            bl = -FOOTPRINT_HALF_LEN + 2 * FOOTPRINT_HALF_LEN * i / nl
+            for j in range(nw + 1):
+                bw = -FOOTPRINT_HALF_WID + 2 * FOOTPRINT_HALF_WID * j / nw
+                points.append((x + bl * c - bw * s, y + bl * s + bw * c))
+        return points
+
+    def _footprint_pose_status(self, x, y, yaw_deg):
+        """单个位姿的车体检查，返回 (状态, 最近真实障碍距离)。
+
+        中心：内切禁行/真实障碍/未知都拒——那种位置车身确实放不下；
+        车体网格：只拒真实障碍、未知、出图；膨胀代价（1~252）不拒，
+              因为沿板平行行驶时靠板一侧的车壳本来就落在膨胀区里。
+        """
+        cls = self._cost_class(self._gcost(x, y))
+        if cls != 'ok':
+            return cls, None
+        for px, py in self._footprint_samples(x, y, yaw_deg):
+            cls = self._cost_class(self._gcost(px, py))
+            if cls != 'ok':
+                return cls, None
+        return 'ok', self._obstacle_clearance(x, y)
+
+    def _sweep_status(self, start, goal, step=None):
+        """沿 start->goal 直线插值（朝向同步插值），逐位姿检查车体扫掠。
+
+        步长默认取代价栅格尺寸（0.02m）：用 0.05m 步长时，0.04m 宽的薄板
+        可以正好落在两次插值之间而漏检（离线用例已复现）。
+        返回 (状态, 途中最小最近障碍距离)；任一位姿不合法立即返回。
+        """
+        if step is None:
+            step = self.gcost[1] if self.gcost is not None else 0.02
+        dist = hypot(goal[0] - start[0], goal[1] - start[1])
+        steps = max(1, int(np.ceil(dist / step)))
+        dyaw = (goal[2] - start[2] + 180.0) % 360.0 - 180.0
+        clearance = None
+        for k in range(steps + 1):
+            t = float(k) / steps
+            x = start[0] + (goal[0] - start[0]) * t
+            y = start[1] + (goal[1] - start[1]) * t
+            yaw = start[2] + dyaw * t
+            status, clr = self._footprint_pose_status(x, y, yaw)
+            if status != 'ok':
+                return status, clearance
+            if clr is not None and (clearance is None or clr < clearance):
+                clearance = clr
+        return 'ok', clearance
+
+    def _obstacle_clearance(self, x, y, window=0.50):
+        """该点到最近"真实障碍"格（254）的距离；窗口内没有则返回 window。
+
+        用真实障碍而不是膨胀代价：膨胀 0~252 只表示离障碍多近的罚分，
+        贴板平行行驶时数值本来就高，不能当碰撞依据。
+        """
+        if self.gcost is None:
             return None
-        return max(costs)
+        arr, res, ox, oy = self.gcost
+        col = int((x - ox) / res)
+        row = int((y - oy) / res)
+        if not (0 <= row < arr.shape[0] and 0 <= col < arr.shape[1]):
+            return None
+        win = max(1, int(window / res))
+        r0, r1 = max(0, row - win), min(arr.shape[0], row + win + 1)
+        c0, c1 = max(0, col - win), min(arr.shape[1], col + win + 1)
+        sub = arr[r0:r1, c0:c1]
+        mask = (sub == COST_LETHAL[0]) | (sub == COST_LETHAL[1])
+        occ = np.nonzero(mask)
+        if occ[0].size == 0:
+            return float(window)
+        dist = np.hypot(occ[0] + r0 - row, occ[1] + c0 - col) * res
+        return float(dist.min())
 
     def _execute_escape(self, start, cand):
         """交给 move_base 低速执行一小段，三条退出条件任一命中即取消。
@@ -1400,6 +1515,38 @@ class NavigationDemo(object):
         except (IndexError, ValueError):
             return None
 
+    def _template1_route_points(self):
+        """解析 ~template1_route（"x,y,yaw; x,y,yaw"），返回 [[x,y,yaw]] 或 None。
+
+        这些是实测 map 坐标，**不参与** _grid_origin/_grid_heading 换算；
+        用于格心落点恰好压在挡板拐角、或需要"入口摆正→沿板平行→板端外转弯"
+        这种自定义走法。任一项解析失败只跳过该项；全部失败返回 None，
+        由调用方回退到 _template1_via（格号方案）。
+        """
+        if not self.template1_route:
+            return None
+        points = []
+        for item in str(self.template1_route).split(';'):
+            item = item.strip()
+            if not item:
+                continue
+            parts = [p.strip() for p in item.split(',')]
+            try:
+                if len(parts) < 2:
+                    raise ValueError('至少需要 x,y')
+                x, y = float(parts[0]), float(parts[1])
+                yaw = float(parts[2]) if len(parts) > 2 and parts[2] else 0.0
+            except ValueError:
+                rospy.logwarn('[模板1] _template1_route 里 %r 格式应为 x,y[,yaw(度)]，'
+                              '已跳过', item)
+                continue
+            points.append([x, y, yaw])
+        if not points:
+            rospy.logwarn('[模板1] _template1_route=%r 解析不出点，回退 _template1_via',
+                          self.template1_route)
+            return None
+        return points
+
     def _template1_via_cells(self):
         """解析 ~template1_via（形如 "15:90,24:0,35:0"），非法项跳过。
 
@@ -1437,21 +1584,32 @@ class NavigationDemo(object):
             rospy.logwarn('[模板1] 车未停在第一检测点附近，跳过 14→44 路线')
             return False
 
-        via_cells = self._template1_via_cells()
-        rospy.loginfo('[模板1] 中转格 %s → 目标 goals[11] %s',
-                      ', '.join('%d(%.0f°)' % c for c in via_cells), target)
-        via = []
-        for cell, yaw in via_cells:
-            row, column = divmod(cell - 1, 9)
-            via.append((cell, self._grid_to_map(row * 0.4, column * 0.4, yaw)))
+        # 优先用实测 map 坐标指定入口/通过/转弯点（_template1_route）；
+        # 没配才退回到"格号 + 到达朝向"（_template1_via）。
+        route_points = self._template1_route_points()
+        if route_points is not None:
+            via = [('实测点%d' % (k + 1), p) for k, p in enumerate(route_points)]
+            rospy.loginfo('[模板1] 使用实测路线 %d 点（不参与格网换算）：%s',
+                          len(via),
+                          '; '.join('(%.2f, %.2f, %.0f°)' % tuple(p) for p in route_points))
+        else:
+            via_cells = self._template1_via_cells()
+            rospy.loginfo('[模板1] 中转格 %s → 目标 goals[11] %s',
+                          ', '.join('%d(%.0f°)' % c for c in via_cells), target)
+            via = []
+            for cell, yaw in via_cells:
+                row, column = divmod(cell - 1, 9)
+                via.append(('%d号格' % cell,
+                            self._grid_to_map(row * 0.4, column * 0.4, yaw)))
         _, _, c, s = self.grid_transform
         east_axis = (-s, c)
 
-        for i, (cell, goal) in enumerate(via + [(44, target)]):
+        stops = via + [('目标(检测点2)', target)]
+        for i, (label, goal) in enumerate(stops):
             if i > 0:
                 start, _, _ = self._current_pose(max_age=CORRIDOR_POSE_MAX_AGE)
             if start is None:
-                rospy.logwarn('[模板1] 车位不可用，跳过到 %d 号格的导航', cell)
+                rospy.logwarn('[模板1] 车位不可用，跳过到 %s 的导航', label)
                 return False
             if i == len(via):
                 state, detail, goal = self._plan_mission_goal(11, start)
@@ -1459,9 +1617,9 @@ class NavigationDemo(object):
                 state, detail = self._make_plan(start, goal,
                                                 east_axis=east_axis if i == 0 else None)
             if state != 'ok':
-                rospy.logwarn('[模板1] 到 %d 号格未发目标（%s）：%s', cell, state, detail)
+                rospy.logwarn('[模板1] 到 %s 未发目标（%s）：%s', label, state, detail)
                 return False
-            rospy.loginfo('[模板1] 到 %d 号格 %s 有全局路径（%s）', cell, goal, detail)
+            rospy.loginfo('[模板1] 到 %s %s 有全局路径（%s）', label, goal, detail)
             if i < len(via):
                 arrived = self.goto(goal, timeout=self.transit_timeout,
                                     param_name='_transit_timeout',
@@ -1745,6 +1903,7 @@ def main():
               enable_transit=navi.enable_transit,
               template1_east_route=navi.template1_east_route,
               template1_via=navi.template1_via or '(默认 %s)' % (TEMPLATE1_EAST_VIA,),
+              template1_route=navi.template1_route or '(未配置，用格号)',
               grid_origin=navi.grid_origin or '(未标定)',
               grid_heading=navi.grid_heading,
               detect_backoff=navi.detect_backoff,
