@@ -14,7 +14,11 @@ DWAPlannerROS:
   # 改这里后必须重启 navigation.launch 才生效，并先用
   #   rosparam get /move_base/DWAPlannerROS/max_vel_x
   # 核对实车生效值（车上日志可能带了仓库版没有的诊断改动）。
-  max_vel_x: 0.10
+  # 0.10 -> 0.15（整体提速 1.5×）：与 max_vel_trans / min_vel_x /
+  # max_vel_theta / scaling_speed 同批按 1.5 倍缩放。注意停车距离也随之
+  # 放大约 1.5 倍，贴临时挡板时先看有没有擦碰；若擦碰，优先把本行降回
+  # 0.12，其它项不动。
+  max_vel_x: 0.15
   # 允许低速倒车：窄处/贴障时多一个脱困选择（只前进 + 只能原地转时，
   # 一旦车头方向被挡就只剩 rotate_recovery）。
   # 底盘能接收负 linear.x；务必先做可撤销对照：
@@ -22,7 +26,7 @@ DWAPlannerROS:
   # 空旷处发"车后方 0.35m、朝向不变"，确认 cmd.vx / wheel.vx / 实车三者都后退，
   # 再把本行写成 -0.08。停用只需把这里改回 0.0。
   # 绝对值需 > min_vel_trans(0.05)，否则样本会被放大到 min_vel_trans。
-  min_vel_x: -0.08
+  min_vel_x: -0.12
 
   # 横移：完全禁用。
   # Melodic 下 vy_samples: 0 并不会关闭横移采样（实测仍出现 vy=0.20），
@@ -30,17 +34,21 @@ DWAPlannerROS:
   max_vel_y: 0.0
   min_vel_y: 0.0
 
-  # 平移速度窗口（与 max_vel_x 同步 0.15 -> 0.10，否则窗口上限不生效）
-  max_vel_trans: 0.10
+  # 平移速度窗口（必须与 max_vel_x 同步，否则窗口上限不生效）：0.10 -> 0.15
+  max_vel_trans: 0.15
   # 原 0.2 太高：终点前无法低速微调，也过滤掉慢速直行样本
-  min_vel_trans: 0.05
+  # 0.05 -> 0.075：与整体 1.5× 同步，否则起步/微调段会被抽稀
+  min_vel_trans: 0.075
 
   # 2.0 -> 0.8：贴挡板转弯时角速度越大，车角扫过的半径越大。
   # 保持 > min_vel_theta(0.2)，静止起步仍能采样到合法角速度。
-  max_vel_theta: 0.8
+  # 0.8 -> 1.2（1.5×）：转弯更快，车角扫掠半径不变，但角速度更大时
+  # 贴挡板转向的碰撞时间更短。
+  max_vel_theta: 1.2
   # 关键：原地慢转下限必须 <= acc_lim_theta / controller_frequency = 3.0 / 10 = 0.3 rad/s，
-  # 否则从静止起步的首周期采样不到任何合法角速度，表现为"有空间却不动/反复前后"
-  min_vel_theta: 0.2
+  # 否则从静止起步的首周期采样不到任何合法角速度，表现为"有空间却不动/反复前后"。
+  # 0.2 -> 0.25：跟着提速，但**不能到 0.3**（正好等于上限，边界处采样不稳）。
+  min_vel_theta: 0.25
 
   acc_lim_x: 3.0
   acc_lim_theta: 3.0
@@ -85,9 +93,10 @@ DWAPlannerROS:
   occdist_scale: 0.10
   forward_point_distance: 0.325
   stop_time_buffer: 0.2
-  # 注意：max_vel_x=0.10 时速度到不了 scaling_speed(0.25)，速度缩放在低速段
-  # 基本不生效。降速对照期间先不动它，等确认停准后再整体复核。
-  scaling_speed: 0.25
+  # 注意：max_vel_x=0.15 仍低于 scaling_speed(0.375)，速度缩放在全程基本不生效
+  # （等同于不减速通过终点）。0.25 -> 0.375 与整体 1.5× 同步；
+  # 若终点前冲过头，把它降到 0.12（必须低于 max_vel_x 才会触发缩放）。
+  scaling_speed: 0.375
   max_scaling_factor: 0.2
 
 # Oscillation Prevention Parameters

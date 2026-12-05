@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # 仓库参考值，判据字串与 yaml 注释保持一致
 REF = {
-    'min_vel_theta': 0.20,
+    'min_vel_theta': 0.25,
     'acc_lim_theta': 3.0,
     'controller_frequency': 10.0,
     'max_vel_x': 0.15,

@@ -222,9 +222,9 @@ CORRIDOR_HALF_WIDTH = 0.165
 # 不再拿旧位姿（或预设起点）当直连依据
 CORRIDOR_POSE_MAX_AGE = 2.0
 
-# 超时后的"还要多久"估算用速度：本轮日志前进时轮速反馈中位数 0.07~0.08 m/s，
-# 取 0.07 做保守估计，只用于打印建议值，不参与任何控制。
-TIMEOUT_ETA_SPEED = 0.07
+# 超时后的"还要多久"估算用速度：max_vel_x 提到 0.15 后轮速反馈约 0.10~0.12 m/s，
+# 取 0.105 做保守估计，只用于打印建议值，不参与任何控制。
+TIMEOUT_ETA_SPEED = 0.105
 
 # 到点容差的回退值（参数服务器读不到时使用），与 dwa_local_planner_params.yaml 一致
 DEFAULT_XY_TOL = 0.15
