@@ -353,7 +353,7 @@ class NavigationDemo(object):
         dyaw = (target[2] / 180.0 * pi - yaw + pi) % (2 * pi) - pi
         return dxy, abs(degrees(dyaw))
 
-    def _log_goal_failure(self, target, why):
+    def _log_goal_failure(self, target, why, reason=''):
         """失败时打印位姿偏差，区分"转不出去"和"只差朝向没收敛"。"""
         dxy, dyaw = self._pose_error(target)
         if dxy is None:
@@ -365,7 +365,10 @@ class NavigationDemo(object):
         elif dxy <= 0.15:
             hint = '位置和朝向都在容差内'
         else:
-            hint = '位置还没到，先查出口是否可通行/能否转出去'
+            hint = '位置还没到，先查该点两侧/车角扫掠范围内有无近障'
+        if 'control' in (reason or '').lower():
+            hint += '；move_base 报 Failed to find a valid control，' \
+                    '说明该姿态下局部无可行轨迹（先查近障，再核对 min_vel_theta）'
         rospy.logwarn('[Navi] 失败段（%s）：位置偏差 %.2fm，朝向偏差 %.1f°，'
                       '当前点余隙 %s → %s',
                       why, dxy, dyaw,
@@ -415,7 +418,8 @@ class NavigationDemo(object):
         if state != GoalStatus.SUCCEEDED:
             rospy.logwarn('[Navi] 导航未成功 state=%s，目标: %s', state, p)
             self.stop_base()
-            self._log_goal_failure(p, 'state=%s' % state)
+            self._log_goal_failure(p, 'state=%s' % state,
+                                   self.move_base.get_goal_status_text())
             return False
 
         rospy.loginfo('[Navi] 到达目标点 %s', p)

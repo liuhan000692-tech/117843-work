@@ -115,6 +115,7 @@ if [ "$MODE" = "check" ]; then
   echo "  3) nav-log 标签页         看目标耗时、恢复行为(rotate_recovery)、停滞提示"
   echo "  4) odom_check.py          手动走 1m/转 90°，比 /wheel_odom 与实测"
   echo "  5) goal_accuracy.py       量出实车位置，分解 到点=定位误差+控制误差"
+  echo "  6) check_dwa_params.py    核对生效转向参数（静止纯旋转可采样判据）"
   echo ""
   echo "在 RViz 用 2D Pose Estimate 设好位姿后，可单独复跑："
   echo "  $SRC"

@@ -11,6 +11,13 @@
   python3 send_goal.py --index 5          # 直接用 LZR_run.py 里的 GOALS[5]
   python3 send_goal.py --route 11         # 按 LZR_run.py 的 TRANSIT[11] 逐段复跑
 
+  # 原地左转 30°（frame=base_link 的简写，用于验证"静止能不能转"）
+  python3 send_goal.py --rotate 30 --timeout 20
+  python3 send_goal.py --frame base_link --x 0 --y 0 --yaw 30
+
+frame=base_link 时目标按"发目标那一刻的车体位姿"换算成 map 再算残差，
+所以结束偏差仍然是 map 坐标系下的位置与朝向。
+
 输出：
   发出后等待结果，打印 state / reason / 耗时；失败时再打印结束位姿偏差
   （位置偏差 m、朝向偏差 °），用来区分"转不出去"和"只差朝向没收敛"。
@@ -64,6 +71,24 @@ class PoseWatch(object):
         return math.hypot(x - px, y - py), abs(math.degrees(dyaw))
 
 
+def target_in_map(watcher, x, y, yaw_deg, frame):
+    """把目标换算成 map 坐标，供"结束残差"使用。
+
+    frame=map 时原样返回；frame=base_link 时按"发送前那一刻的位姿"换算
+    （纯旋转测试 --x 0 --y 0 --yaw 30 就是这种）。拿不到位姿返回 None。
+    """
+    if frame == 'map':
+        return x, y, yaw_deg
+    if frame != 'base_link':
+        return None
+    if watcher.pose is None:
+        return None
+    sx, sy, syaw = watcher.pose
+    mx = sx + x * math.cos(syaw) - y * math.sin(syaw)
+    my = sy + x * math.sin(syaw) + y * math.cos(syaw)
+    return mx, my, math.degrees(syaw) + yaw_deg
+
+
 def load_mission():
     """复用 LZR_run.py 的 GOALS / TRANSIT，避免两处坐标不一致。"""
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
@@ -89,9 +114,15 @@ def parse_args():
     parser.add_argument('--route', type=int,
                         help='按 TRANSIT[index] 逐段复跑，最后到 GOALS[index]')
     parser.add_argument('--frame', default='map')
+    parser.add_argument('--rotate', type=float,
+                        help='原地转向测试：等价于 --frame base_link --x 0 --y 0 '
+                             '--yaw DEG（正数向左）')
     parser.add_argument('--timeout', type=float, default=40.0)
     args, _ = parser.parse_known_args(rospy.myargv()[1:])
 
+    if args.rotate is not None:
+        args.frame = 'base_link'
+        args.x, args.y, args.yaw = 0.0, 0.0, args.rotate
     if args.route is not None:
         return args
     if args.index is not None:
@@ -128,8 +159,12 @@ def send_one(client, x, y, yaw, frame, timeout):
     return finished, state, reason, elapsed
 
 
-def report_error(watcher, x, y, yaw):
+def report_error(watcher, expect, desc):
     """打印结束时的位姿偏差，区分"转不出去"和"只差朝向没收敛"。"""
+    if expect is None:
+        print('  结束偏差: 拿不到当前位姿或目标不在 map/base_link 帧，无法计算')
+        return
+    x, y, yaw = expect
     dxy, dyaw = watcher.error_to(x, y, yaw)
     if dxy is None:
         print('  结束偏差: 未收到 /amcl_pose，无法计算')
@@ -139,30 +174,39 @@ def report_error(watcher, x, y, yaw):
     elif dxy <= 0.15:
         tail = '  ← 位置与朝向都在容差内'
     else:
-        tail = '  ← 位置还没到，先查出口能否通行/转出去'
-    print('  结束偏差: 位置 %.2fm，朝向 %.1f°%s' % (dxy, dyaw, tail))
+        tail = '  ← 位置还没到，先查该点能否通行/转出去'
+    print('  结束偏差(相对%s): 位置 %.2fm，朝向 %.1f°%s'
+          % (desc, dxy, dyaw, tail))
 
 
-def report(watcher, tag, x, y, yaw, timeout, finished, state, reason, elapsed):
-    print('%s 目标 x=%.2f y=%.2f yaw=%.0f° (超时 %.0fs)'
-          % (tag, x, y, yaw, timeout))
+def report(watcher, tag, req, expect, timeout, finished, state, reason, elapsed):
+    x, y, yaw, frame = req
+    print('%s 目标 x=%.2f y=%.2f yaw=%.0f° (frame=%s, 超时 %.0fs)'
+          % (tag, x, y, yaw, frame, timeout))
+    if frame != 'map' and expect is not None:
+        print('  期望的 map 位姿: (%.2f, %.2f, %.0f°)'
+              % (expect[0], expect[1], expect[2]))
     if not finished:
         print('  [超时] %.0fs 内未结束，已取消目标。' % timeout)
         print('         若小车仍在沿有效路径前进，用 --timeout 55 再试。')
-        report_error(watcher, x, y, yaw)
+        report_error(watcher, expect, 'map')
         return 2
     print('  结果: %s(%d) 原因: %s 耗时 %.1fs'
           % (STATUS_NAME.get(state, 'UNKNOWN'), state,
              reason if reason else '(无文本)', elapsed))
     if state == GoalStatus.SUCCEEDED:
         print('  [成功] 该点可达。')
-        report_error(watcher, x, y, yaw)
+        report_error(watcher, expect, 'map')
         return 0
-    report_error(watcher, x, y, yaw)
+    report_error(watcher, expect, 'map')
     print('  [失败] 排查方向：')
-    if reason and 'plan' in reason.lower():
+    low = (reason or '').lower()
+    if 'plan' in low:
         print('    - 规划失败：查目标是否在占用/膨胀区、地图连通性、AMCL 定位')
-    elif reason and ('collision' in reason.lower() or 'velocity' in reason.lower()):
+    elif 'control' in low:
+        print('    - Failed to find a valid control：局部规划器无可行轨迹。'
+              '查该点两侧/左前方的近距离回波与车角扫掠范围（外接半径 0.234m）')
+    elif 'collision' in low or 'velocity' in low:
         print('    - DWA 无法生成安全轨迹：查起点外廓(0.36x0.30)、朝向、局部障碍')
     else:
         print('    - 看 nav-log 标签页：有 [恢复动作] 就是旋转恢复，'
@@ -198,7 +242,8 @@ def run_route(client, index, frame, timeout, watcher):
     route_audit(route)
     for i, p in enumerate(route):
         tag = '[%d/%d]' % (i + 1, len(route))
-        rc = report(watcher, tag, p[0], p[1], p[2], timeout,
+        expect = target_in_map(watcher, p[0], p[1], p[2], frame)
+        rc = report(watcher, tag, (p[0], p[1], p[2], frame), expect, timeout,
                     *send_one(client, p[0], p[1], p[2], frame, timeout))
         if rc != 0:
             print('[中止] 第 %d 段未通过，先修这一段再复跑整条路线' % (i + 1))
@@ -223,7 +268,9 @@ def main():
     if args.route is not None:
         return run_route(client, args.route, args.frame, args.timeout, watcher)
 
-    return report(watcher, '发送', args.x, args.y, args.yaw, args.timeout,
+    expect = target_in_map(watcher, args.x, args.y, args.yaw, args.frame)
+    return report(watcher, '发送', (args.x, args.y, args.yaw, args.frame), expect,
+                  args.timeout,
                   *send_one(client, args.x, args.y, args.yaw,
                             args.frame, args.timeout))
 

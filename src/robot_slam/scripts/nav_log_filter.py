@@ -52,6 +52,7 @@ PATTERNS = [
     ('DWA失败', re.compile(
         r'DWA planner failed|Could not find a valid velocity|'
         r'potential collision|Trajectory Rollout failed|'
+        r'Failed to find a valid control|'
         r'Rotate recovery|aborting', re.I)),
     ('恢复动作', re.compile(
         r'Recovery behavior|clearing.*costmap|conservative reset|'
