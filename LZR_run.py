@@ -25,6 +25,13 @@ Author:Zachary
   * GOALS 里格网点（GRID_CELLS）写的是赛场理想坐标，现场用
     _grid_origin/_grid_heading 做平移+旋转标定；检测点还可用
     _detect_backoff 沿观察方向整体后退，避免被挡板压住或拍不全线索牌。
+  * goto() 等待期间做卡滞检测：4s 内 >=6 次新全局路径 + map->base_link 平移
+    <5cm + 未进入最终对准（距目标 >0.35m）。触发后取消目标并等取消确认，
+    以实际停车位为基准取前/后/左/右 0.22~0.25m 候选，按"轮廓代价 → 试规划
+    有解 → 不绕远"筛选、余隙大者优先，交给 move_base 低速执行（不碰
+    /cmd_vel、不用 _drive_for），再用 TF 核对位移，有效才重试原目标一次。
+    定位过期（TF>1s）立即取消并停车；模板 1 的 14->15 段排除向西的脱困点。
+  * 短距离脱困只做一次：无候选、位移不足或重试再次卡滞就结束本段并记原因。
   * 任务开始前读 /amcl_pose 与 /map 计算起点余隙：小于车体外接半径(默认
     0.255m) 时原地转不出去，先沿车头方向直行 0.35~0.80m 再转向（起步段）。
   * 视觉服务返回 success=False（采集失败/云端失败）时按"无线索"处理并记录原因。
@@ -35,10 +42,11 @@ import os
 import rospy
 import sys
 from actionlib_msgs.msg import GoalStatus
+from collections import deque
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from math import atan2, cos, degrees, floor, hypot, pi, radians, sin
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
-from nav_msgs.msg import OccupancyGrid
+from nav_msgs.msg import OccupancyGrid, Path
 from nav_msgs.srv import GetPlan
 from std_msgs.msg import String
 
@@ -114,6 +122,31 @@ GRID_CELLS = {
 # 第 15 格是离开第 14 格的东向出口，后两点须按现场代价图验证。
 TEMPLATE1_EAST_VIA = [(15, 90.0), (24, 0.0), (35, 0.0)]
 TEMPLATE1_MAX_WEST_DRIFT = 0.08
+
+# ==================== 短距离脱困（卡滞） ====================
+# 触发判据（三条同时满足）：
+#   1) 最近 STUCK_WINDOW 秒内收到 >= STUCK_MIN_PLANS 次新全局路径
+#      （planner_frequency=2Hz 时 4s 最多 8 次，卡住时几乎每次重规划都发一条）；
+#   2) 相对"上次明显位移"的 map->base_link 平移 < STUCK_MAX_MOVE；
+#   3) 距目标仍 > STUCK_FINAL_MARGIN，排除最后一段原地对朝向（那段车不动是正常的）。
+STUCK_WINDOW = 4.0
+STUCK_MIN_PLANS = 6
+STUCK_MAX_MOVE = 0.05
+STUCK_FINAL_MARGIN = 0.35
+
+# 脱困候选：以实际停车位为基准，前/后/左/右各两档
+ESCAPE_DISTANCES = (0.22, 0.25)
+# 执行判据：TF 核对到的实际位移 >= 该值才算"脱困成功"（约等于 xy_goal_tolerance
+# 0.15 的一半——15cm 容差内短目标返回 SUCCEEDED 可能只走了几厘米）
+ESCAPE_MIN_MOVE = 0.10
+# 单个候选的执行上限：到点/到位/超时任一命中即取消，避免冲过头
+ESCAPE_TIMEOUT = 12.0
+# 候选的路径长度上限系数：L > 2*直线 + 0.10 视为"明显绕远"直接排除
+ESCAPE_DETOUR_RATIO = 2.0
+ESCAPE_DETOUR_SLACK = 0.10
+# 车体轮廓（footprint 0.36x0.30 + padding 0.015）：用于候选点的代价采样
+FOOTPRINT_HALF_LEN = 0.195
+FOOTPRINT_HALF_WID = 0.165
 
 # ==================== 中转点（分段绕行） ====================
 # 用途：把"大角度起步 + 长距离绕行"拆成几段短距离直行，避免 DWA 在窄处
@@ -267,6 +300,12 @@ class NavigationDemo(object):
         self.gcost = None
         rospy.Subscriber('/move_base/global_costmap/costmap', OccupancyGrid,
                          self._gcost_cb, queue_size=1)
+
+        # 新全局路径时间戳：卡滞判据靠它区分"规划器在反复重算"与"车在正常走"。
+        # 名字由 base_global_planner=global_planner/GlobalPlanner 决定。
+        self.plan_times = deque(maxlen=64)
+        rospy.Subscriber('/move_base/GlobalPlanner/plan', Path,
+                         self._plan_cb, queue_size=5)
 
         self.move_base = actionlib.SimpleActionClient('move_base', MoveBaseAction)
         if not self.move_base.wait_for_server(rospy.Duration(60)):
@@ -486,6 +525,10 @@ class NavigationDemo(object):
         return float(dist.min())
 
     # ------------------- 全局代价地图试规划 -------------------
+    def _plan_cb(self, _msg):
+        """记录每条新全局路径的时间（只关心频率，不关心内容）。"""
+        self.plan_times.append(rospy.get_time())
+
     def _gcost_cb(self, msg):
         info = msg.info
         self.gcost = (np.array(msg.data, dtype=np.int16).reshape(
@@ -1027,16 +1070,33 @@ class NavigationDemo(object):
         goal.target_pose.pose.orientation.z = q[2]
         goal.target_pose.pose.orientation.w = q[3]
 
-        self.move_base.send_goal(
-            goal, self._done_cb, self._active_cb, self._feedback_cb)
+        retry_left = 1          # 每次 goto 最多脱困一次；重试仍卡滞就结束本段
+        while True:
+            goal.target_pose.header.stamp = rospy.Time.now()
+            self.move_base.send_goal(
+                goal, self._done_cb, self._active_cb, self._feedback_cb)
+            outcome = self._wait_goal_outcome(timeout, p, east_departure)
 
-        if east_departure is None:
-            finished = self.move_base.wait_for_result(rospy.Duration(timeout))
-        else:
-            finished = self._wait_for_east_departure(timeout, *east_departure)
-            if finished is None:
+            if outcome == 'done':
+                break
+            if outcome == 'stuck':
+                if retry_left <= 0:
+                    rospy.logerr('[Navi] 脱困后再次卡滞，结束本段：%s', p)
+                    self._log_goal_failure(p, '脱困后再次卡滞')
+                    return False
+                retry_left -= 1
+                if not self._short_escape(p, east_departure):
+                    rospy.logerr('[Navi] 卡滞且脱困未产生有效位移，结束本段：%s', p)
+                    self._log_goal_failure(p, '卡滞且无可通脱困点')
+                    return False
+                rospy.loginfo('[Navi] 脱困已产生有效位移，重试原目标一次：%s', p)
+                continue
+            if outcome != 'timeout':
+                # 'pose_lost' / 'west_drift'：等待函数内部已取消目标并停车
+                rospy.logerr('[Navi] 本段中止（%s）：%s', outcome, p)
                 return False
-        if not finished:
+
+            # ---- 超时 ----
             # 顺序很重要：先取消并停车，再查位姿/打日志。
             # 反过来时，TF 查询与日志耗时期间旧目标仍在执行，车会继续动。
             self.move_base.cancel_goal()
@@ -1071,29 +1131,233 @@ class NavigationDemo(object):
         # 目标已带朝向，move_base 会自己收敛；此处不再额外补转
         return True
 
-    def _wait_for_east_departure(self, timeout, start, east_axis):
-        """监视到 15 号格的实际位移。None 表示已取消，False 表示超时。"""
+    def _wait_goal_outcome(self, timeout, target, east_departure=None):
+        """轮询等待 move_base 结果，同时做定位过期、东偏与卡滞检测。
+
+        返回 'done' | 'timeout' | 'stuck' | 'pose_lost' | 'west_drift'。
+        'stuck' / 'pose_lost' / 'west_drift' 返回前都已取消目标、等取消确认并发零速。
+
+        卡滞判据（三条同时满足，见文件顶部常量）：
+          4s 窗口内新路径 >= 6 次（planner_frequency=2Hz 时最多 8 次）、
+          相对上次明显位移的平移 < 5cm、
+          距目标 > 0.35m（最后一段只原地对朝向不算卡滞）。
+        """
         deadline = rospy.get_time() + timeout
+        base_pose = None                  # 上次"明显位移"后的位置，卡滞基准
+        base_time = rospy.get_time()
         while not rospy.is_shutdown():
             remaining = deadline - rospy.get_time()
             if remaining <= 0:
-                return False
-            if self.move_base.wait_for_result(rospy.Duration(min(remaining, 0.15))):
-                return True
-            pose, _, _ = self._current_pose(max_age=0.5)
+                return 'timeout'
+            if self.move_base.wait_for_result(rospy.Duration(min(remaining, 0.10))):
+                return 'done'
+
+            pose, _age, _src = self._current_pose(max_age=1.0)
             if pose is None:
-                reason = '失去新鲜定位'
-            else:
-                westward = ((start[0] - pose[0]) * east_axis[0]
-                            + (start[1] - pose[1]) * east_axis[1])
-                if westward <= TEMPLATE1_MAX_WEST_DRIFT:
-                    continue
-                reason = '实测向西偏移 %.2fm' % westward
-            self.move_base.cancel_goal()
-            self.stop_base()
-            rospy.logwarn('[模板1] 东向出口已取消：%s', reason)
-            return None
+                self._cancel_and_confirm()
+                rospy.logerr('[Navi] map->base_link 超过 1s 未更新（定位过期），'
+                             '已取消目标并停车：%s', target)
+                return 'pose_lost'
+
+            if east_departure is not None:
+                s, axis = east_departure
+                westward = ((s[0] - pose[0]) * axis[0]
+                            + (s[1] - pose[1]) * axis[1])
+                if westward > TEMPLATE1_MAX_WEST_DRIFT:
+                    self._cancel_and_confirm()
+                    rospy.logwarn('[模板1] 东向出口已取消：实测向西偏移 %.2fm',
+                                  westward)
+                    return 'west_drift'
+
+            if base_pose is None:
+                base_pose = (pose[0], pose[1])
+                base_time = rospy.get_time()
+                continue
+
+            if hypot(pose[0] - base_pose[0], pose[1] - base_pose[1]) > STUCK_MAX_MOVE:
+                base_pose = (pose[0], pose[1])
+                base_time = rospy.get_time()
+                continue
+
+            if hypot(pose[0] - target[0], pose[1] - target[1]) <= STUCK_FINAL_MARGIN:
+                continue
+
+            now = rospy.get_time()
+            if now - base_time < STUCK_WINDOW:
+                continue
+            recent = [t for t in self.plan_times if now - t <= STUCK_WINDOW]
+            if len(recent) < STUCK_MIN_PLANS:
+                continue
+
+            self._cancel_and_confirm()
+            rospy.logwarn('[Navi] 判定卡滞：%.1fs 内 %d 次新路径、平移 < %.2fm、'
+                          '距目标 %.2fm；已取消并停车，准备短距离脱困',
+                          STUCK_WINDOW, len(recent), STUCK_MAX_MOVE,
+                          hypot(pose[0] - target[0], pose[1] - target[1]))
+            return 'stuck'
+        return 'timeout'
+
+    def _cancel_and_confirm(self, timeout=1.5):
+        """取消当前目标并等 actionlib 给出结果，然后发零速。"""
+        self.move_base.cancel_goal()
+        confirmed = self.move_base.wait_for_result(rospy.Duration(timeout))
+        state = self.move_base.get_state()
+        self.stop_base()
+        if confirmed or state == GoalStatus.PREEMPTED:
+            rospy.loginfo('[Navi] 取消已确认（state=%s）', state)
+            return True
+        rospy.logwarn('[Navi] 取消未在 %.1fs 内确认（state=%s），已发零速',
+                      timeout, state)
         return False
+
+    # ------------------- 短距离脱困 -------------------
+    def _short_escape(self, target, east_departure=None):
+        """前/后/左/右 0.22~0.25m 候选：验轮廓 → 试规划 → 交给 move_base 执行。
+
+        返回 True 表示 TF 核对到 >= ESCAPE_MIN_MOVE 的实际位移。
+        全程不碰 /cmd_vel，也不用 _drive_for()：速度仍由 DWA 的 max_vel_x 限制。
+        """
+        pose, _age, src = self._current_pose(max_age=1.0)
+        if pose is None:
+            rospy.logwarn('[脱困] 定位不可用（%s），不做脱困', src)
+            return False
+        start = (pose[0], pose[1], pose[2])
+        east_axis = None if east_departure is None else east_departure[1]
+
+        candidates = self._escape_candidates(start, east_axis)
+        if not candidates:
+            rospy.logwarn('[脱困] 前后左右 %d 个候选全被排除（轮廓压障/规划无解/绕远），'
+                          '结束本段', 4 * len(ESCAPE_DISTANCES))
+            return False
+        rospy.loginfo('[脱困] 起点 (%.2f, %.2f, %.0f°)，可用候选 %d 个',
+                      start[0], start[1], start[2], len(candidates))
+        for cand, fp_cost, _length, detail in candidates:
+            rospy.loginfo('[脱困] 试执行 (%s)：轮廓最大代价 %d、全局路径 %s',
+                          ', '.join('%.2f' % v for v in cand), fp_cost, detail)
+            if self._execute_escape(start, cand):
+                return True
+            rospy.logwarn('[脱困] 该候选位移不足，换下一个')
+        return False
+
+    def _escape_candidates(self, start, east_axis=None):
+        """生成并筛选脱困候选，返回 [(点, 轮廓最大代价, 路径长, 说明)]。
+
+        筛选顺序：轮廓采样无致命代价 → make_plan 有解 → 路径长不超
+        2×直线+0.10（排除明显绕远）。排序：先比轮廓最大代价（余隙大优先），
+        再比路径长。模板 1 的 14→15 段（east_axis 非 None）排除任何向西超过
+        TEMPLATE1_MAX_WEST_DRIFT 的候选，否则执行后立刻触发西偏保护。
+        """
+        yaw = radians(start[2])
+        ux, uy = cos(yaw), sin(yaw)
+        lx, ly = -uy, ux
+        dirs = (('前', ux, uy), ('后', -ux, -uy), ('左', lx, ly), ('右', -lx, -ly))
+        out = []
+        for name, dx, dy in dirs:
+            for dist in ESCAPE_DISTANCES:
+                cx = start[0] + dx * dist
+                cy = start[1] + dy * dist
+                if east_axis is not None:
+                    east_proj = (dx * east_axis[0] + dy * east_axis[1]) * dist
+                    if east_proj < -TEMPLATE1_MAX_WEST_DRIFT:
+                        rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：会触发东向保护',
+                                      name, cx, cy)
+                        continue
+                fp_cost = self._footprint_cost(cx, cy, start[2])
+                if fp_cost is None:
+                    rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：轮廓采样出图',
+                                  name, cx, cy)
+                    continue
+                if fp_cost >= 99:
+                    rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：轮廓压致命/内切区'
+                                  '（代价 %d）', name, cx, cy, fp_cost)
+                    continue
+                goal = (cx, cy, start[2])
+                state, detail = self._make_plan(start, goal)
+                if state != 'ok':
+                    rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：试规划 %s（%s）',
+                                  name, cx, cy, state, detail)
+                    continue
+                length = self._plan_length(detail)
+                if (length is not None
+                        and length > ESCAPE_DETOUR_RATIO * dist + ESCAPE_DETOUR_SLACK):
+                    rospy.loginfo('[脱困] 排除%s向 (%.2f, %.2f)：明显绕远（%s，'
+                                  '直线 %.2fm）', name, cx, cy, detail, dist)
+                    continue
+                out.append((goal, fp_cost, length, detail))
+        out.sort(key=lambda item: (item[1],
+                                   item[2] if item[2] is not None else 9.9))
+        return out
+
+    def _footprint_cost(self, x, y, yaw_deg):
+        """候选点上车体轮廓（footprint + padding）各采样点的全局代价最大值。
+
+        轮廓按 3×3 采样：四角、四边中点、中心。出图/代价图未就绪返回 None。
+        """
+        c, s = cos(radians(yaw_deg)), sin(radians(yaw_deg))
+        samples = [(x, y)]
+        for fl in (-1, 0, 1):
+            for fw in (-1, 0, 1):
+                if fl == 0 and fw == 0:
+                    continue
+                bl, bw = fl * FOOTPRINT_HALF_LEN, fw * FOOTPRINT_HALF_WID
+                samples.append((x + bl * c - bw * s, y + bl * s + bw * c))
+        costs = [self._gcost(px, py) for px, py in samples]
+        if any(v is None for v in costs):
+            return None
+        return max(costs)
+
+    def _execute_escape(self, start, cand):
+        """交给 move_base 低速执行一小段，三条退出条件任一命中即取消。
+
+        退出：action 完成 / TF 核对位移 >= ESCAPE_MIN_MOVE / 超 ESCAPE_TIMEOUT。
+        15cm 到点容差下，短目标可能返回 SUCCEEDED 却只挪几厘米，
+        所以最终能否脱困只认 TF 量到的位移，不看 SUCCEEDED。
+        """
+        goal = MoveBaseGoal()
+        goal.target_pose.header.frame_id = 'map'
+        goal.target_pose.header.stamp = rospy.Time.now()
+        goal.target_pose.pose.position.x = cand[0]
+        goal.target_pose.pose.position.y = cand[1]
+        goal.target_pose.pose.position.z = 0.0
+        q = yaw_to_quaternion(cand[2] / 180.0 * pi)
+        goal.target_pose.pose.orientation.x = q[0]
+        goal.target_pose.pose.orientation.y = q[1]
+        goal.target_pose.pose.orientation.z = q[2]
+        goal.target_pose.pose.orientation.w = q[3]
+
+        self.move_base.send_goal(
+            goal, self._done_cb, self._active_cb, self._feedback_cb)
+        begin = rospy.get_time()
+        while not rospy.is_shutdown():
+            if rospy.get_time() - begin >= ESCAPE_TIMEOUT:
+                break
+            if self.move_base.wait_for_result(rospy.Duration(0.10)):
+                break
+            pose, _age, _src = self._current_pose(max_age=1.0)
+            if pose is None:
+                break
+            if hypot(pose[0] - start[0], pose[1] - start[1]) >= ESCAPE_MIN_MOVE:
+                break
+        self._cancel_and_confirm()
+
+        pose, _age, _src = self._current_pose(max_age=1.0)
+        if pose is None:
+            rospy.logwarn('[脱困] 执行后定位不可用，无法核对位移')
+            return False
+        moved = hypot(pose[0] - start[0], pose[1] - start[1])
+        ok = moved >= ESCAPE_MIN_MOVE
+        rospy.loginfo('[脱困] (%s) 执行结束：TF 核对位移 %.2fm → %s',
+                      ', '.join('%.2f' % v for v in cand), moved,
+                      '有效' if ok else '不足')
+        return ok
+
+    @staticmethod
+    def _plan_length(info):
+        """从 _make_plan 的 '128 点 / 3.42m' 里取长度；解析失败返回 None。"""
+        try:
+            return float(info.split('/')[-1].strip().rstrip('m'))
+        except (IndexError, ValueError):
+            return None
 
     def _goto_template1_second_detection(self, target):
         """模板 1 的 14→44，运动前逐段按实际停车位姿验路。"""
