@@ -143,7 +143,8 @@ start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/
 #   export MISSION_ARGS="_goal_timeout:=50.0"      单段导航加时（2.16m 直段按
 #                                                  实测 0.07m/s 约 31s，35s 只够
 #                                                  30% 余量；纯零速度时加时无效）
-#   export MISSION_ARGS="_start_kick:=0"           关掉起步段
+#   export MISSION_ARGS="_start_kick:=0"           起步段默认已关闭（源码默认 0）；
+#                                                  写 0.6 才恢复"先直行一小段"
 MISSION_ARGS="${MISSION_ARGS:-}"
 start_tab "mission"   "sleep 12; $SRC; python3 $WORKSPACE/LZR_run.py $MISSION_ARGS"
 start_tab "wakeup"    "sleep 13; $SRC; cd $WORKSPACE/src/robot_slam/scripts && python3 start.py"

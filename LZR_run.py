@@ -185,8 +185,12 @@ class NavigationDemo(object):
         # 每个中转点单独计时，短段不需要 35s
         self.transit_timeout = rospy.get_param('~transit_timeout', 25.0)
 
-        # 起步段：起点余隙不足时先沿车头直行一小段（0 表示关闭）
-        self.start_kick = rospy.get_param('~start_kick', 0.60)
+        # 起步段：起点余隙不足时先沿车头直行一小段。
+        # 默认 0 = 关闭：现场出现过"任务在发第一个检测点之前就被余隙检查拦住"，
+        # 结果整轮任务没开始。需要时显式打开：
+        #   python3 LZR_run.py _start_kick:=0.6   （或写进 local.env 的 MISSION_ARGS）
+        # 打开后会沿车头找 0.35~0.80m 的空点先走一步；找不到则本轮不发第一个检测点。
+        self.start_kick = rospy.get_param('~start_kick', 0.0)
         # 能否原地转向的判据半径：必须与 footprint + footprint_padding 一致。
         # 名义 0.36x0.30 加 3cm padding 后 = hypot(0.21, 0.18) = 0.277m；
         # 仍写 0.234 会漏报"余隙其实不够、一转就蹭"的起点。
@@ -518,6 +522,9 @@ class NavigationDemo(object):
 
     def _start_kick_point(self):
         """沿车头方向找一个 0.35~0.80m 的空旷点，先直行一小步。
+
+        注意 ~start_kick 默认已是 0（关闭）：本函数只在显式打开时才做检查，
+        关闭时直接返回 'enough'，任务照常发第一个检测点。
 
         起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.277m），
         move_base 无法在原地转向：全局路径一开始就要拐弯，DWA 出不了可行轨迹，
