@@ -140,7 +140,9 @@ start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/
 # 附加参数可用 config/local.env 的 MISSION_ARGS 传，例如：
 #   export MISSION_ARGS="_enable_transit:=false"   强制关掉中转点绕行（一般不需要，
 #                                                  程序已按底图判据格+直连走廊自动判断）
-#   export MISSION_ARGS="_goal_timeout:=55.0"      单段导航加时
+#   export MISSION_ARGS="_goal_timeout:=50.0"      单段导航加时（2.16m 直段按
+#                                                  实测 0.07m/s 约 31s，35s 只够
+#                                                  30% 余量；纯零速度时加时无效）
 #   export MISSION_ARGS="_start_kick:=0"           关掉起步段
 MISSION_ARGS="${MISSION_ARGS:-}"
 start_tab "mission"   "sleep 12; $SRC; python3 $WORKSPACE/LZR_run.py $MISSION_ARGS"

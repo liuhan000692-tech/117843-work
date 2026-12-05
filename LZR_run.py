@@ -154,6 +154,10 @@ CORRIDOR_HALF_WIDTH = 0.18
 # 位姿新鲜度：超过该秒数就退回 GOALS 里的起点坐标，避免用陈旧定位判路线
 CORRIDOR_POSE_MAX_AGE = 2.0
 
+# 超时后的"还要多久"估算用速度：本轮日志前进时轮速反馈中位数 0.07~0.08 m/s，
+# 取 0.07 做保守估计，只用于打印建议值，不参与任何控制。
+TIMEOUT_ETA_SPEED = 0.07
+
 TRANSIT_GATE = {
     11: [(0.95, 2.28), (1.20, 2.30), (1.50, 2.30)],
 }
@@ -166,8 +170,10 @@ class NavigationDemo(object):
         self.arrive_pub = rospy.Publisher('/voicewords', String, queue_size=10)
         self.pub = rospy.Publisher('/cmd_vel', Twist, queue_size=10)
 
-        # 单段导航超时；实车若"能持续沿有效路径前进但 35s 不够"，
-        # 用 python3 LZR_run.py _goal_timeout:=55.0 覆盖即可，不必改代码
+        # 单段导航超时。默认 35s 是"够转弯+减速+对准"的经验值；
+        # 长直段（如 10->11 约 2.16m、实测轮速 0.07m/s ≈ 31s 纯直行）要加时，
+        # 用 config/local.env 的 MISSION_ARGS 或命令行覆盖，不必改代码：
+        #   python3 LZR_run.py _goal_timeout:=50.0
         self.goal_timeout = rospy.get_param('~goal_timeout', 35.0)
         # 中转点绕行：见 TRANSIT 表。关闭后所有目标点恢复直连。
         self.enable_transit = rospy.get_param('~enable_transit', True)
@@ -176,7 +182,10 @@ class NavigationDemo(object):
 
         # 起步段：起点余隙不足时先沿车头直行一小段（0 表示关闭）
         self.start_kick = rospy.get_param('~start_kick', 0.60)
-        self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.234)
+        # 能否原地转向的判据半径：必须与 footprint + footprint_padding 一致。
+        # 名义 0.36x0.30 加 3cm padding 后 = hypot(0.21, 0.18) = 0.277m；
+        # 仍写 0.234 会漏报"余隙其实不够、一转就蹭"的起点。
+        self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.277)
         self.start_waypoint = rospy.get_param('~start_waypoint', '')
 
         # 起点位姿与静态地图：判断"能不能原地转向"，并自动生成起步点
@@ -465,13 +474,21 @@ class NavigationDemo(object):
             start, end = corridor
             if not (0 <= end < len(GOALS)):
                 return True
-            if (self.pose is not None and self.pose_time is not None
-                    and rospy.get_time() - self.pose_time <= CORRIDOR_POSE_MAX_AGE):
-                source = (self.pose[0], self.pose[1])
-                origin = '当前位姿(%.2f, %.2f)' % source
+            # 起点必须用"实际停车姿态"：上一段失败时车停在半路，拿 GOALS[start]
+            # 算出来的"畅通"只代表计划起点，不代表车此刻能不能直着过去。
+            pose, age, src = self._current_pose()
+            if pose is not None and (age is None or age <= CORRIDOR_POSE_MAX_AGE):
+                source = (pose[0], pose[1])
+                origin = '当前位姿(%.2f, %.2f, %s, 年龄 %s)' % (
+                    pose[0], pose[1], src,
+                    'n/a' if age is None else '%.1fs' % age)
             elif 0 <= start < len(GOALS):
                 source = (GOALS[start][0], GOALS[start][1])
-                origin = 'GOALS[%d]' % start
+                origin = '预设 GOALS[%d]' % start
+                rospy.logwarn('[Navi] 位姿不可用或过旧（%s，年龄 %s），走廊判据退回'
+                              '预设起点 GOALS[%d]；这条结论只代表计划起点，'
+                              '实际停车点请在现场核对',
+                              src, 'n/a' if age is None else '%.1fs' % age, start)
             else:
                 return True
             target = (GOALS[end][0], GOALS[end][1])
@@ -500,7 +517,7 @@ class NavigationDemo(object):
     def _start_kick_point(self):
         """沿车头方向找一个 0.35~0.80m 的空旷点，先直行一小步。
 
-        起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.234m），
+        起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.277m），
         move_base 无法在原地转向：全局路径一开始就要拐弯，DWA 出不了可行轨迹，
         只能落到 rotate_recovery 整圈转。先给一个与车头同向的短目标，车不用
         转就能先离开停车位。
@@ -537,18 +554,22 @@ class NavigationDemo(object):
 
         candidates = [d for d in (0.80, 0.65, 0.50, 0.35)
                       if d <= self.start_kick + 0.2]
+        measured = []
         for dist in candidates:
             px = x + dist * cos(yaw)
             py = y + dist * sin(yaw)
             cl_new = self.clearance(px, py)
+            measured.append('%+.2fm→%s' % (dist, 'n/a' if cl_new is None
+                                           else '%.2fm' % cl_new))
             if cl_new is not None and cl_new >= self.min_turn_clearance:
                 rospy.logwarn('[起步] 起点余隙 %.2fm 不足（< %.2fm），先沿车头 '
                               '%.2fm 走到 (%.2f, %.2f)，余隙 %.2fm，再转向',
                               cl, self.min_turn_clearance, dist, px, py, cl_new)
                 return [px, py, degrees(yaw)]
-        rospy.logwarn('[起步] 车头 %.2f~%.2fm 内没有余隙 >= %.2fm 的位置；'
-                      '请人工挪车或重新定位后再启动任务',
-                      min(candidates), max(candidates), self.min_turn_clearance)
+        rospy.logwarn('[起步] 车头 %.2f~%.2fm 内没有余隙 >= %.2fm 的位置'
+                      '（各候选点实测 %s）；请人工挪车或重新定位后再启动任务',
+                      min(candidates), max(candidates), self.min_turn_clearance,
+                      ', '.join(measured))
         return None
 
     def _run_start_kick(self):
@@ -581,11 +602,15 @@ class NavigationDemo(object):
 
     # ------------------- 失败定位 -------------------
     def _tolerances(self):
-        """实车生效的到点容差（读 /move_base/DWAPlannerROS，不是写死值）。"""
+        """实车生效的到点容差（读 /move_base/DWAPlannerROS，不是写死值）。
+
+        回退默认值与 dwa_local_planner_params.yaml 保持一致（位置 0.15m、
+        朝向 0.06rad≈3.4°），避免参数没加载时报出一个假容差。
+        """
         if self.xy_tol is None:
             ns = '/move_base/DWAPlannerROS'
             self.xy_tol = float(rospy.get_param(ns + '/xy_goal_tolerance', 0.15))
-            self.yaw_tol = float(rospy.get_param(ns + '/yaw_goal_tolerance', 0.01))
+            self.yaw_tol = float(rospy.get_param(ns + '/yaw_goal_tolerance', 0.06))
             rospy.loginfo('[Navi] 实车到点容差：位置 %.2fm，朝向 %.2f°（%.3f rad）',
                           self.xy_tol, degrees(self.yaw_tol), self.yaw_tol)
         return self.xy_tol, self.yaw_tol
@@ -629,9 +654,15 @@ class NavigationDemo(object):
             hint = '位置和朝向都在容差内（SUCCEEDED 却报失败，多为 preempt）'
         else:
             hint = '位置还没到，先查该点两侧/车角扫掠范围内有无近障'
-        if 'control' in (reason or '').lower():
+        text = (reason or '').lower()
+        if 'control' in text:
             hint += '；move_base 报 Failed to find a valid control，' \
                     '说明该姿态下局部无可行轨迹（先查近障，再核对 min_vel_theta）'
+        elif 'plan' in text:
+            hint += '；move_base 报 Failed to find a valid plan，' \
+                    '说明全局路径根本不存在：先查全局代价地图上的起点格与' \
+                    '目标格是否被占用/未知（RViz 勾选 Global Costmap 的 costmap 层），' \
+                    '再看 allow_unknown 与目标点是否被新挡板围死'
         rospy.logwarn('[Navi] 失败段（%s）：位置偏差 %.2fm/容差 %.2f，'
                       '朝向偏差 %.1f°/容差 %.2f°，%s 年龄 %s，当前点余隙 %s → %s',
                       why, dxy, xy_tol, dyaw, degrees(yaw_tol), src,
@@ -685,8 +716,19 @@ class NavigationDemo(object):
 
         finished = self.move_base.wait_for_result(rospy.Duration(timeout))
         if not finished:
+            dxy, _dyaw = self._pose_error(p)
             self.move_base.cancel_goal()
             rospy.logwarn('[Navi] 导航超时(%.0fs)，已取消目标: %s', timeout, p)
+            if dxy is not None:
+                eta = dxy / TIMEOUT_ETA_SPEED
+                suggest = max(eta * 1.6 + 10.0, timeout + 5.0)
+                rospy.logwarn('[Navi] 超时剩余 %.2fm；按 %.2fm/s 估算纯直行还需约 '
+                              '%.0fs。若取消前一直在接近目标 → %s 有效，'
+                              '先把 _goal_timeout 试到 %.0f；'
+                              '若取消前 cmd 长期为 0（零速度/反复规划失败）→ 加时无效，'
+                              '先查该点通路与障碍',
+                              dxy, TIMEOUT_ETA_SPEED, eta,
+                              '_goal_timeout:=%.0f' % suggest, suggest)
             self.stop_base()
             self._log_goal_failure(p, '超时 %.0fs' % timeout)
             return False
