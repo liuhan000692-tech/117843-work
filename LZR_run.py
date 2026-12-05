@@ -69,6 +69,14 @@ def yaw_to_quaternion(yaw):
 # ==================== 常量配置 ====================
 # 检测点(对应 goals 下标)
 POINTS = [10, 11, 12, 13]
+DETECTION_HALF_WIDTH = 0.20  # 以最终 map 坐标为中心，X、Y 各允许的偏差（米）
+
+
+def in_detection_area(pose, center):
+    return (pose is not None and
+            max(abs(pose[0] - center[0]), abs(pose[1] - center[1]))
+            <= DETECTION_HALF_WIDTH + 1e-9)
+
 
 # 线索编号 -> 任务点(goals 下标)
 TASK_GOAL_MAP = {31: 0, 32: 1, 33: 2, 40: 3, 41: 4, 42: 5, 49: 6, 50: 7, 51: 8}
@@ -599,6 +607,31 @@ class NavigationDemo(object):
                      for a, b in zip(poses[:-1], poses[1:]))
         return 'ok', '%d 点 / %.2fm' % (len(poses), length)
 
+    def _plan_mission_goal(self, index, start):
+        """返回规划状态、说明、实际落点。只有线索检测点允许改选区域内的落点。"""
+        center = GOALS[index]
+        state, info = self._make_plan(start, center)
+        if state != 'blocked' or index not in POINTS:
+            return state, info, center
+
+        # 5 cm 采样，包含四边和四角。从离中心最近的位置开始，保持相机朝向。
+        offsets = sorted((i * i + j * j, i, j)
+                         for i in range(-4, 5) for j in range(-4, 5) if i or j)
+        step = DETECTION_HALF_WIDTH / 4
+        for _, i, j in offsets:
+            if rospy.is_shutdown():
+                return 'blocked', '节点正在关闭，停止区域试规划', center
+            dx, dy = i * step, j * step
+            candidate = [center[0] + dx, center[1] + dy, center[2]]
+            state, info = self._make_plan(start, candidate)
+            if state == 'ok':
+                rospy.loginfo('[检测区] goals[%d] 中心无解，选用 (%.3f, %.3f, %.1f°)，'
+                              '相对中心 (%+.2f, %+.2f)m', index, *candidate, dx, dy)
+                return state, info, candidate
+            if state == 'unavailable':
+                return 'blocked', '中心无解，区域试规划中断：' + info, center
+        return 'blocked', '检测区内未找到有路径的采样点', center
+
     def _log_plan_block(self, index, start, target):
         """全局代价地图无解时打印可定位的证据：起点/中点/终点的代价。
 
@@ -641,7 +674,7 @@ class NavigationDemo(object):
             current = wp
         if not passed:
             return None
-        state, info = self._make_plan(current, GOALS[index])
+        state, info, _ = self._plan_mission_goal(index, current)
         if state == 'ok':
             rospy.loginfo('[Navi] goals[%s] 中转链末端到目标可解：%s', index, info)
         else:
@@ -1400,8 +1433,7 @@ class NavigationDemo(object):
 
         start, _, _ = self._current_pose(max_age=CORRIDOR_POSE_MAX_AGE)
         first = GOALS[10]
-        xy_tolerance, _ = self._tolerances()
-        if start is None or hypot(start[0] - first[0], start[1] - first[1]) > xy_tolerance:
+        if not in_detection_area(start, first):
             rospy.logwarn('[模板1] 车未停在第一检测点附近，跳过 14→44 路线')
             return False
 
@@ -1421,8 +1453,11 @@ class NavigationDemo(object):
             if start is None:
                 rospy.logwarn('[模板1] 车位不可用，跳过到 %d 号格的导航', cell)
                 return False
-            state, detail = self._make_plan(start, goal,
-                                            east_axis=east_axis if i == 0 else None)
+            if i == len(via):
+                state, detail, goal = self._plan_mission_goal(11, start)
+            else:
+                state, detail = self._make_plan(start, goal,
+                                                east_axis=east_axis if i == 0 else None)
             if state != 'ok':
                 rospy.logwarn('[模板1] 到 %d 号格未发目标（%s）：%s', cell, state, detail)
                 return False
@@ -1463,7 +1498,7 @@ class NavigationDemo(object):
 
         state, info = 'unavailable', '无法确认当前位姿'
         if start is not None:
-            state, info = self._make_plan(start, target)
+            state, info, target = self._plan_mission_goal(index, start)
             if state == 'ok':
                 rospy.loginfo('[Navi] goals[%s] 全局代价地图直连可解（%s，起点 %s）'
                               '→ 跳过中转点', index, info, src)
@@ -1520,6 +1555,14 @@ class NavigationDemo(object):
                          'n/a' if dyaw is None else '%.1f°' % dyaw,
                          wp[0], wp[1], wp[2], self.transit_timeout)
             return False
+        if index in POINTS:
+            # 中转链是在出发前试算的，最后一段按实际停车位置重新选点。
+            pose, _, _ = self._current_pose(max_age=CORRIDOR_POSE_MAX_AGE)
+            if pose is not None:
+                state, info, target = self._plan_mission_goal(index, pose)
+                if state == 'blocked':
+                    rospy.logwarn('[检测区] goals[%d] 中转后无可达落点：%s', index, info)
+                    return False
         return self.goto(target)
 
     def cancel(self):
@@ -1538,6 +1581,21 @@ class NavigationDemo(object):
             self.tts_client('前往第%s个检测点失败' % label)
             return False
 
+        center = GOALS[point]
+        pose, _, src = self._current_pose(max_age=1.0)
+        if not in_detection_area(pose, center):
+            rospy.logwarn('[检测区] goals[%d] 停位 %s（%s），无法确认在中心 '
+                          '(%.3f, %.3f) 的 ±%.2fm 内，跳过拍照',
+                          point, pose, src, center[0], center[1], DETECTION_HALF_WIDTH)
+            return False
+        _, yaw_tol = self._tolerances()
+        yaw_error = abs((pose[2] - center[2] + 180.0) % 360.0 - 180.0)
+        if yaw_error > degrees(yaw_tol):
+            rospy.logwarn('[检测区] goals[%d] 朝向偏差 %.1f° 超过 %.1f°，跳过拍照',
+                          point, yaw_error, degrees(yaw_tol))
+            return False
+        rospy.loginfo('[检测区] goals[%d] 停车偏差 (%+.3f, %+.3f)m，朝向偏差 %.1f°，开始识别',
+                      point, pose[0] - center[0], pose[1] - center[1], yaw_error)
         detect_result = self.detect_clue()
         if detect_result is None:
             rospy.logwarn('检测点 goals[%s] 未获得识别结果', point)
