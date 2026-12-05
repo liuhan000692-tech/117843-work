@@ -54,17 +54,16 @@ DWAPlannerROS:
   acc_lim_theta: 3.0
   acc_lim_y: 4.0
 
-  xy_goal_tolerance: 0.15
-  # 0.01 rad ≈ 0.57°：到点后要"抠"到极准才结束，容易在目标旁小幅来回修正。
-  # 实测依据（检测点 1）：取消时位置误差 0.14m（在 0.15m 容差内），
-  # 朝向偏差 2.9° 却远超 0.57°，于是位置早就到了、只在原地摆头直到超时。
-  # 0.06 rad ≈ 3.44°，把 2.9° 收进来，同时留 0.5° 余量。
-  # 注意：该参数影响所有目标点。单测（send_goal.py --index N --timeout 35）
-  # 确认能到点且相机拍照方向可用后，再跑整套；其他检测点的拍照角度也要复核。
-  # 临时试值（不改文件、重启 navigation.launch 前有效）：
-  #   rosrun dynamic_reconfigure dynparam set \
-  #       /move_base/DWAPlannerROS yaw_goal_tolerance 0.06
-  yaw_goal_tolerance: 0.06
+  # 0.15 -> 0.20：略放宽，别为了最后 5cm 反复来回搓。
+  # 配合全局 default_tolerance 0.45 与 LZR_run 的"0.60m 内就地拍照"兜底，
+  # 宁可在容差内停稳，也不要为了抠最后几厘米而超时判失败。
+  xy_goal_tolerance: 0.20
+  # 历史：0.01 rad(0.57°) 时检测点 1 位置误差 0.14m 已进容差、朝向 2.9° 却远超
+  # 0.57°，表现为"早就到了、只在原地摆头"直到超时；0.06 rad(3.44°) 修过一版。
+  # 0.06 -> 0.12(6.9°)：检测点拍照完全够用（相机 FOV 远大于 7°），
+  # 留出 AMCL 抖动余量，避免最后几度反复摆头吃满超时。
+  # 该参数影响所有目标点，任务点入框若实测接受不了再回到 0.06。
+  yaw_goal_tolerance: 0.12
   latch_xy_goal_tolerance: false
 
 # Forward Simulation Parameters
@@ -90,7 +89,10 @@ DWAPlannerROS:
   # 过度压制，车在挡板前原地左右试探（cmd 反复 ±，位置几乎不变）直到超时；
   # 降到 0.10 后仍高于原 0.03，保留近障减速，但不至于不敢靠近检测点。
   # 若实测出现"贴板不减速"，每次只加 0.05（0.15/0.20）回退，不要直接到 0.5。
-  occdist_scale: 0.10
+  # 0.10 -> 0.06：保留防直撞能力，但不再在窄缝里吓得原地前后抖。
+  # 注意赛制"触碰围挡即终止"，本值不能再往下调（<0.05 等于放弃近障减速），
+  # 贴板余量改由 footprint_padding 0.01 + inflation_radius 0.18 保证。
+  occdist_scale: 0.06
   forward_point_distance: 0.325
   stop_time_buffer: 0.2
   # 注意：max_vel_x=0.15 仍低于 scaling_speed(0.375)，速度缩放在全程基本不生效

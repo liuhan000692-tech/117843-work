@@ -1,24 +1,33 @@
 
 GlobalPlanner:                                  # Also see: http://wiki.ros.org/global_planner
   old_navfn_behavior: false                     # Exactly mirror behavior of navfn, use defaults for other boolean parameters, default false
-  use_quadratic: true                           # Use the quadratic approximation of the potential. Otherwise, use a simpler calculation, default true
+  # true -> false：二次近似（quadratic）的势场在窄通道两侧同时被膨胀区抬高时，
+  # 会形成"鞍点/平台"，梯度下降原地打转，日志报
+  #   Failed to get a plan from potential when a legal potential was found
+  # 改用非二次的简单势（Dijkstra 距离）后该假死消失；代价是路径略微贴内切边界，
+  # 由 use_grid_path + costmap 膨胀保证不与挡板相交。
+  use_quadratic: false                          # Use the quadratic approximation of the potential. Otherwise, use a simpler calculation, default true
   use_dijkstra: true                            # Use dijkstra's algorithm. Otherwise, A*, default true
-  use_grid_path: false                          # Create a path that follows the grid boundaries. Otherwise, use a gradient descent method, default false
-  
+  # false -> true：沿栅格回溯出路径，而不是从势场做梯度下降。
+  # 这是根治上面那条 "Failed to get a plan from potential" 的关键项：
+  # 梯度下降在窄道/挡板端头容易一步跨进致命格而整条路径作废，栅格回溯不会。
+  use_grid_path: true                           # Create a path that follows the grid boundaries. Otherwise, use a gradient descent method, default false
+
   allow_unknown: true                           # Allow planner to plan through unknown space, default true
                                                 #Needs to have track_unknown_space: true in the obstacle / voxel layer (in costmap_commons_param) to work
   planner_window_x: 0.0                         # default 0.0
   planner_window_y: 0.0                         # default 0.0
-  # 0.5 -> 0.10 -> 0.20 -> 0.35：0.10 太严，AMCL 漂移 2~3cm 就可能让目标格
-  # 落进膨胀区，全局规划直接失败；0.5 又太松，会把车拉到挡板边硬挤。
+  # 0.5 -> 0.10 -> 0.20 -> 0.35 -> 0.45：0.10 太严，AMCL 漂移 2~3cm 就可能让
+  # 目标格落进膨胀区，全局规划直接失败；0.5 又太松，会把车拉到挡板边硬挤。
   # 0.35 是为"检测点正上方被临时挡板压住"准备的：挡板（约 0.2m 宽）+ 膨胀区
-  # 0.20 合计约 0.3m，0.35m 的收点半径才能在挡板外找到最近合法落脚点，
+  # 0.18 合计约 0.28m，0.45m 的收点半径能在挡板外找到最近合法落脚点，
   # 使 move_base 返回 SUCCEEDED 而不是 ABORTED（NO VALID PATH / 无法靠拢）。
-  # 副作用：其他目标点也可能停在离目标 0.35m 处，故 yaw_goal_tolerance 仍由
-  # DWA 收（0.06rad），相机拍照只要求"完整拍到 20cm 高线索牌"，可接受；
-  # 3x3 任务点入框要求严格，实测若发现停偏，用 local.env 的 MISSION_ARGS
-  # 单独覆盖本参数或改回 0.20。
-  default_tolerance: 0.35
+  # 改 0.35 -> 0.45 的理由：赛制是"触碰围挡即终止"，但"到不了就认输"同样丢分。
+  # 0.45m 内落到合法格 + 由 LZR_run.mission() 的"0.60m 内就地慢转拍照"兜底，
+  # 绝大多数情况仍能拍到墙上 20cm 高的线索牌；宁可停远 10cm 也不要 ABORTED。
+  # 副作用：其他目标点也可能停在离目标 0.45m 处（任务点入框要求严格，实测若
+  # 发现停偏，用 local.env 的 MISSION_ARGS 单独覆盖本参数或改回 0.20/0.35）。
+  default_tolerance: 0.45
   
   publish_scale: 100                            # Scale by which the published potential gets multiplied, default 100
   planner_costmap_publish_frequency: 0.0        # default 0.0

@@ -20,6 +20,29 @@ base_global_planner: "global_planner/GlobalPlanner"
 # ---- 恢复行为 ----
 recovery_behavior_enabled: true
 
+# 自定义恢复链（move_base 1.16 的 recovery_behaviors 插件列表）。
+# 默认链是 conservative_reset(3.0m) + rotate_recovery + aggressive_reset(1.84m)：
+# 本场地只有 3.6m，3.0m 的 clear 半径等于"几乎不清"，车体附近的挡板残影
+# 永远擦不掉；连续 3 次规划失败（每次 5s，共约 15.3s）就直接 ABORTED(4)，
+# 日志表现为"检测点失败"。这里换成"只清障碍层、且真能清到车边"的一档，
+# 并把清图半径压到 0.3m（清掉 0.3m 以外的全部动态残影，0.3m 内的实时激光
+# 标记保留——那部分是真实挡板，清了才会硬撞）。
+#
+# 注意：
+#   * 只清 obstacle_layer，不动 static/inflation，静态地图与膨胀区不受影响；
+#   * 清完下一帧激光会重新 mark 真实障碍，不会出现"清完就冲"；
+#   * 不放 rotate_recovery：本场地围栏窄，整圈旋转最容易用车身扫到挡板
+#     （赛制触碰围挡即终止），脱困改由 LZR_run.py 的 _short_escape 做
+#     "有规划保证的短距离平移 + TF 核对位移"；
+#   * 该配置需要 move_base >= 1.16（本车 1.16.7，支持 layer_names/reset_distance）。
+recovery_behaviors:
+  - name: 'clear_near'
+    type: 'clear_costmap_recovery/ClearCostmapRecovery'
+
+clear_near:
+  reset_distance: 0.3
+  layer_names: ["obstacle_layer"]
+
 # 原地旋转恢复（rotate_recovery）是否允许伴随清障旋转。
 # 本场地围栏窄，"离开检测点转不出去"时最容易触发它：
 #   * true ：move_base 会原地转一圈并清掉局部代价地图里的动态障碍；

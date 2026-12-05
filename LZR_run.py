@@ -33,7 +33,7 @@ Author:Zachary
     定位过期（TF>1s）立即取消并停车；模板 1 的 14->15 段排除向西的脱困点。
   * 短距离脱困只做一次：无候选、位移不足或重试再次卡滞就结束本段并记原因。
   * 任务开始前读 /amcl_pose 与 /map 计算起点余隙：小于车体外接半径(默认
-    0.255m) 时原地转不出去，先沿车头方向直行 0.35~0.80m 再转向（起步段）。
+    0.249m) 时原地转不出去，先沿车头方向直行 0.35~0.80m 再转向（起步段）。
   * 视觉服务返回 success=False（采集失败/云端失败）时按"无线索"处理并记录原因。
 '''
 import actionlib
@@ -56,7 +56,7 @@ sys.path.insert(0, os.path.join(
 from tf_lite import TfBuffer, yaw_of  # noqa: E402
 from run_logger import setup_run_logger, log_calls, log_state  # noqa: E402
 
-from std_srvs.srv import Trigger  # noqa: E402
+from std_srvs.srv import Empty, Trigger  # noqa: E402
 
 # 自定义 TTS 语音播报服务接口
 from TTS_audio.srv import StringService, StringServiceRequest
@@ -146,16 +146,39 @@ STUCK_FINAL_MARGIN = 0.35
 # 脱困候选：以实际停车位为基准，前/后/左/右各两档
 ESCAPE_DISTANCES = (0.22, 0.25)
 # 执行判据：TF 核对到的实际位移 >= 该值才算"脱困成功"（约等于 xy_goal_tolerance
-# 0.15 的一半——15cm 容差内短目标返回 SUCCEEDED 可能只走了几厘米）
+# 0.20 的一半——20cm 容差内短目标返回 SUCCEEDED 可能只走了几厘米）
 ESCAPE_MIN_MOVE = 0.10
 # 单个候选的执行上限：到点/到位/超时任一命中即取消，避免冲过头
 ESCAPE_TIMEOUT = 12.0
 # 候选的路径长度上限系数：L > 2*直线 + 0.10 视为"明显绕远"直接排除
 ESCAPE_DETOUR_RATIO = 2.0
 ESCAPE_DETOUR_SLACK = 0.10
-# 车体轮廓（footprint 0.36x0.30 + padding 0.015）：用于候选点的代价采样
-FOOTPRINT_HALF_LEN = 0.195
-FOOTPRINT_HALF_WID = 0.165
+# 车体轮廓（footprint 0.36x0.30 + padding 0.01）：用于候选点的代价采样。
+# 必须与 costmap_common_params.yaml 的 footprint/footprint_padding 同步：
+#   半长 0.18 + 0.01 = 0.19   半宽 0.15 + 0.01 = 0.16
+FOOTPRINT_HALF_LEN = 0.19
+FOOTPRINT_HALF_WID = 0.16
+
+# ==================== 检测点兜底（"绝不轻易放弃"） ====================
+# 赛制是"触碰围挡即终止"，所以兜底一律走 move_base（受 DWA/代价地图约束），
+# 绝不用开环 cmd_vel 硬推；宁可停远几十厘米拍照，也不要撞。
+#
+# 第 2 级：中心点仍到不了时，沿墙面（相机朝向的切向）左右各偏 0.30m 再试。
+DETECT_BACKUP_OFFSET = 0.30
+# 第 3 级：距检测点中心 < 0.60m 就不再强求到点，原地慢转对准后直接拍照
+# （50cm 外相机照样能认墙上 20cm 高的线索牌）。
+DETECT_CLOSE_RANGE = 0.60
+# 重试/备用点的单次超时上限：防止单个检测点把 3 分钟总时限拖爆。
+DETECT_RETRY_TIMEOUT = 28.0
+# 单个检测点的总预算：中心点(35s) + 清图/慢挪 + 拍照(约10s) 大约 55s。
+# 超预算就不再试备点，直接走"够近就拍"那一级——4 个检测点若各拖满
+# 28s×3 次，光检测点就要 5 分钟以上，终点分根本来不及拿。
+DETECT_BUDGET = 55.0
+# 失败后"朝空旷侧慢挪"的候选距离：由 _execute_escape 执行，位移 >=
+# ESCAPE_MIN_MOVE(0.10m) 即取消，所以实际只挪 8~13cm。
+DETECT_NUDGE_DIST = 0.25
+# 原地对准的最大耗时（闭环，收敛即退）。
+DETECT_ALIGN_TIMEOUT = 8.0
 # 代价地图分级。OccupancyGrid.data 是 int8，costmap 的 0~255 直接按位存：
 #   255(未知) -> -1    254(真实障碍) -> -2    253(内切禁行) -> -3
 # 同时兼容某些实现按正数给出 255/254/253 的情况。
@@ -192,14 +215,14 @@ _COST_TEXT = {
 #   * 之后沿南侧通道东行、再北上东侧通道，五段中转均为 0.3~1.6m 的短直行，
 #     末段 (2.38,2.70)->(1.6,2.8) 0.79m，绕过挡板北端后向西收进 44 号格心。
 #
-# 用含 padding 的外接圆 0.255m 逐段复核（route_check.py --pos 每段一次）：
+# 用含 padding 的外接圆 0.249m 逐段复核（route_check.py --pos 每段一次）：
 #   0.4,1.6   -> 0.30,1.30   余隙 0.597m  OK
 #   0.30,1.30 -> 0.76,0.84   余隙 0.297m  OK
 #   0.76,0.84 -> 2.24,0.84   余隙 0.260m  贴边（仅多 5mm）
-#   2.24,0.84 -> 2.38,1.12   余隙 0.242m  ← 低于 0.255m，这一段仍要改
+#   2.24,0.84 -> 2.38,1.12   余隙 0.242m  ← 低于 0.249m，这一段仍要改
 #   2.38,1.12 -> 2.38,2.70   余隙 0.280m  OK
 #   2.38,2.70 -> 1.6,2.8     余隙 0.300m  OK
-# 南侧通道净宽约 0.52m，2×0.255=0.510m —— 只有 1cm 富余，属于"擦着过"：
+# 南侧通道净宽约 0.52m，2×0.249=0.498m —— 只剩 2cm 富余，属于"擦着过"：
 # padding 再回 0.03 就会整条走不通（2×0.277=0.554 > 0.52）。
 # 段 3 还差 13mm，建议改成两段折线或改走北侧；先用命令复核再上车：
 #   python3 src/robot_slam/scripts/route_check.py --pos 2.24,0.84 --pos 2.38,1.12
@@ -240,9 +263,9 @@ TRANSIT_CORRIDOR = {
     11: (10, 11),    # 检测点4 -> 检测点3 的直连走廊
 }
 
-# 走廊带宽半宽：车体半宽 0.15 + footprint_padding 0.015 = 0.165m。
+# 走廊带宽半宽：车体半宽 0.15 + footprint_padding 0.01 = 0.16m。
 # 改 footprint 或 footprint_padding 时必须同步这里（与 costmap 的 footprint一致）。
-CORRIDOR_HALF_WIDTH = 0.165
+CORRIDOR_HALF_WIDTH = 0.16
 # 位姿新鲜度：TF 链/AMCL 都超过该秒数就认为"无法确认位姿"，
 # 不再拿旧位姿（或预设起点）当直连依据
 CORRIDOR_POSE_MAX_AGE = 2.0
@@ -252,8 +275,8 @@ CORRIDOR_POSE_MAX_AGE = 2.0
 TIMEOUT_ETA_SPEED = 0.105
 
 # 到点容差的回退值（参数服务器读不到时使用），与 dwa_local_planner_params.yaml 一致
-DEFAULT_XY_TOL = 0.15
-DEFAULT_YAW_TOL = 0.06
+DEFAULT_XY_TOL = 0.20
+DEFAULT_YAW_TOL = 0.12
 
 TRANSIT_GATE = {
     11: [(0.95, 2.28), (1.20, 2.30), (1.50, 2.30)],
@@ -284,10 +307,10 @@ class NavigationDemo(object):
         # 打开后会沿车头找 0.35~0.80m 的空点先走一步；找不到则本轮不发第一个检测点。
         self.start_kick = rospy.get_param('~start_kick', 0.0)
         # 能否原地转向的判据半径：必须与 footprint + footprint_padding 一致。
-        # 名义 0.36x0.30 加 1.5cm padding 后 = hypot(0.195, 0.165) = 0.255m；
+        # 名义 0.36x0.30 加 0.01 padding 后 = hypot(0.19, 0.16) = 0.249m；
         # 写大了（0.277/0.291）会把本来能转的起点判成"转不出去"，
         # 写小了（0.234）会漏报"余隙不够、一转就蹭"。
-        self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.255)
+        self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.249)
         self.start_waypoint = rospy.get_param('~start_waypoint', '')
 
         # 格网标定：GOALS 里的任务点/检测点写的是"以 1 号格中心为 (0,0)、
@@ -345,6 +368,20 @@ class NavigationDemo(object):
         self.move_base = actionlib.SimpleActionClient('move_base', MoveBaseAction)
         if not self.move_base.wait_for_server(rospy.Duration(60)):
             rospy.logerr('move_base 在 60s 内未就绪，导航功能不可用')
+
+        # 主动清图服务：每个检测点出发前、以及失败重试前调一次。
+        # 上一检测点静止拍照期间 accumulate 的残影（挡板进出激光视野留下的
+        # 旧标记）会一直挂在局部代价地图上，等到 move_base 自己触发
+        # clear_costmap_recovery 时已经白等了十几秒。
+        self.clear_costmaps_client = None
+        try:
+            rospy.wait_for_service('/move_base/clear_costmaps', timeout=5.0)
+            self.clear_costmaps_client = rospy.ServiceProxy(
+                '/move_base/clear_costmaps', Empty)
+            rospy.loginfo('清图服务 /move_base/clear_costmaps 已连接')
+        except rospy.ROSException:
+            rospy.logwarn('清图服务 5s 内不可用：检测点出发前无法主动清残影，'
+                          '只依赖 move_base 自己的清障恢复行为')
 
         # 全局规划器的试规划服务：请求一次就用"当前全局代价地图"算一条路，
         # plan.poses 为空说明这张图上无解，可以在发目标前就判掉，
@@ -896,7 +933,7 @@ class NavigationDemo(object):
         注意 ~start_kick 默认已是 0（关闭）：本函数只在显式打开时才做检查，
         关闭时直接返回 'enough'，任务照常发第一个检测点。
 
-        起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.255m），
+        起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.249m），
         move_base 无法在原地转向：全局路径一开始就要拐弯，DWA 出不了可行轨迹，
         只能落到 rotate_recovery 整圈转。先给一个与车头同向的短目标，车不用
         转就能先离开停车位。
@@ -1382,8 +1419,8 @@ class NavigationDemo(object):
         """车体多边形内部网格采样（步长 = 代价栅格），覆盖整块车身。
 
         只采 8 个边界点会漏掉"薄板正好落在两个采样点之间"的情况
-        （实测：4cm 竖板可整块穿过 0.195m 长的车体边而不被任何顶点命中），
-        所以按栅格步长铺满，含 padding 后的 0.39×0.33 车身约 21×18 点。
+        （实测：4cm 竖板可整块穿过 0.19m 长的车体边而不被任何顶点命中），
+        所以按栅格步长铺满，含 padding 后的 0.38×0.32 车身约 20×17 点。
         """
         res = self.gcost[1] if self.gcost is not None else 0.02
         c, s = cos(radians(yaw_deg)), sin(radians(yaw_deg))
@@ -1729,31 +1766,195 @@ class NavigationDemo(object):
         return True
 
     # ------------------- 单检测点任务 -------------------
-    @log_calls()
-    def mission(self, point):
-        """导航到检测点并识别线索。成功(含无线索)返回 True，导航失败返回 False。"""
-        rospy.loginfo('导航到检测点 → goals[%s] = %s', point, GOALS[point])
-        if not self.goto_via(point):
-            rospy.logerr('检测点 goals[%s] 导航失败，跳过识别', point)
-            label = POINTS.index(point) + 1 if point in POINTS else point
-            self.tts_client('前往第%s个检测点失败' % label)
-            return False
+    def _clear_costmaps(self, tag=''):
+        """主动清 move_base 代价地图（清完留 0.4s 让下一帧规划用上新图）。
 
-        center = GOALS[point]
-        pose, _, src = self._current_pose(max_age=1.0)
-        if not in_detection_area(pose, center):
-            rospy.logwarn('[检测区] goals[%d] 停位 %s（%s），无法确认在中心 '
-                          '(%.3f, %.3f) 的 ±%.2fm 内，跳过拍照',
-                          point, pose, src, center[0], center[1], DETECTION_HALF_WIDTH)
+        上一检测点静止拍照时的残影会挂在局部代价地图上：move_base 要连续
+        3 次规划失败（约 15s）才触发自己的清障恢复，期间任务看着就是"卡死"。
+        返回是否真的调用了服务。
+        """
+        if self.clear_costmaps_client is None:
             return False
+        try:
+            self.clear_costmaps_client()
+        except rospy.ServiceException as exc:
+            rospy.logwarn('[清图] %s：调用失败 %s', tag, exc)
+            return False
+        rospy.loginfo('[清图] %s：已请求 /move_base/clear_costmaps', tag)
+        rospy.sleep(0.4)
+        return True
+
+    def _detection_targets(self, center):
+        """中心点 + 沿墙面左右各 DETECT_BACKUP_OFFSET 的备用观测点。
+
+        墙面方向 = 相机朝向(center yaw)再转 90°；备用点保持同一 yaw，
+        仍然正对那面墙，只是左右挪开，避开"中心点被临时挡板压住"的情况。
+        备用点只查"落点处车体放不放得下"，不查直线扫掠：去备点的实际路径
+        由 move_base 自己规划（未必是直线），拿起点到终点的直线插值去筛
+        会把本来能绕过去的备点全误杀。
+        """
+        x, y, yaw = center
+        tangent = radians(yaw + 90.0)
+        ux, uy = cos(tangent), sin(tangent)
+        out = [('中心点', [x, y, yaw])]
+        for side, sign in (('左备点', 1.0), ('右备点', -1.0)):
+            target = [x + sign * DETECT_BACKUP_OFFSET * ux,
+                      y + sign * DETECT_BACKUP_OFFSET * uy,
+                      yaw]
+            status, _clr = self._footprint_pose_status(target[0], target[1], yaw)
+            if status != 'ok':
+                rospy.loginfo('[兜底] %s (%.2f, %.2f) 落点车体%s，不采用',
+                              side, target[0], target[1],
+                              _COST_TEXT.get(status, status))
+                continue
+            out.append((side, target))
+        return out
+
+    def _nudge_to_free_side(self):
+        """朝"四周里车体扫掠合法且余隙最大"的一侧挪 8~13cm，脱离膨胀边。
+
+        走 move_base 的短目标（_execute_escape），仍受 DWA 与代价地图约束，
+        不用开环 cmd_vel——赛制触碰围挡即终止，任何兜底都不能硬推。
+        返回实际位移(米)。
+        """
+        pose, _age, _src = self._current_pose(max_age=1.0)
+        if pose is None:
+            rospy.logwarn('[兜底] 慢挪失败：拿不到当前位姿')
+            return 0.0
+        before = (pose[0], pose[1], pose[2])
+        best = None
+        for ang in (0.0, 90.0, -90.0, 180.0):
+            t = radians(pose[2] + ang)
+            cand = [pose[0] + DETECT_NUDGE_DIST * cos(t),
+                    pose[1] + DETECT_NUDGE_DIST * sin(t),
+                    pose[2]]
+            status, clr = self._sweep_status(before, tuple(cand))
+            if status != 'ok':
+                continue
+            if best is None or (clr if clr is not None else 0.0) > best[0]:
+                best = (clr if clr is not None else 0.0, cand)
+        if best is None:
+            rospy.logwarn('[兜底] 前后左右 %.2fm 内都没有扫掠合法的落点，不慢挪',
+                          DETECT_NUDGE_DIST)
+            return 0.0
+        rospy.loginfo('[兜底] 朝余隙 %.2fm 一侧慢挪（约 %.2fm）',
+                      best[0], ESCAPE_MIN_MOVE)
+        self._execute_escape(before, best[1])
+        pose2, _age, _src = self._current_pose(max_age=1.0)
+        moved = 0.0 if pose2 is None else hypot(pose2[0] - before[0],
+                                                pose2[1] - before[1])
+        rospy.loginfo('[兜底] 慢挪实际位移 %.2fm', moved)
+        return moved
+
+    def _align_to_yaw(self, yaw_deg, timeout=DETECT_ALIGN_TIMEOUT):
+        """原地慢转对准 yaw_deg（闭环，收敛即退）。返回最终朝向误差(度)。
+
+        只在原地余隙 >= min_turn_clearance 时才转：这个兜底发生在"已经贴近
+        检测点"的时候，整圈旋转最容易用车角扫到挡板。
+        余隙不够就保留当前朝向直接拍照（相机 FOV 远大于几度偏差）。
+        """
+        pose, _age, _src = self._current_pose(max_age=1.0)
+        if pose is None:
+            rospy.logwarn('[就近拍] 拿不到位姿，跳过原地对准')
+            return None
+        err = abs((yaw_deg - pose[2] + 180.0) % 360.0 - 180.0)
+        clr = self.clearance(pose[0], pose[1])
+        if clr is not None and clr < self.min_turn_clearance:
+            rospy.logwarn('[就近拍] 原地余隙 %.2fm < %.2fm，不转向，'
+                          '保留当前朝向（偏差 %.1f°）直接拍照',
+                          clr, self.min_turn_clearance, err)
+            return err
         _, yaw_tol = self._tolerances()
-        yaw_error = abs((pose[2] - center[2] + 180.0) % 360.0 - 180.0)
-        if yaw_error > degrees(yaw_tol):
-            rospy.logwarn('[检测区] goals[%d] 朝向偏差 %.1f° 超过 %.1f°，跳过拍照',
-                          point, yaw_error, degrees(yaw_tol))
+        tol_deg = degrees(yaw_tol)
+        deadline = rospy.get_time() + timeout
+        msg = Twist()
+        while not rospy.is_shutdown() and rospy.get_time() < deadline:
+            pose, _age, _src = self._current_pose(max_age=1.0)
+            if pose is None:
+                break
+            err = (yaw_deg - pose[2] + 180.0) % 360.0 - 180.0
+            if abs(err) <= tol_deg:
+                break
+            wz = 0.45 if err > 0 else -0.45
+            if abs(err) < 12.0:
+                wz *= 0.4          # 最后 12° 降速，避免冲过目标来回摆
+            msg.angular.z = wz
+            self.pub.publish(msg)
+            rospy.sleep(0.05)
+        self.stop_base()
+        final = abs((yaw_deg - pose[2] + 180.0) % 360.0 - 180.0) if pose else None
+        rospy.loginfo('[就近拍] 原地对准结束：朝向偏差 %s（容差 %.1f°）',
+                      'n/a' if final is None else '%.1f°' % final, tol_deg)
+        return final
+
+    def _reach_detection_point(self, point):
+        """三级"不放弃"兜底，尽量把车弄到检测点附近。返回是否已进入拍照范围。
+
+        1) 中心点：出发前清图 -> goto_via（含判路/中转/内建脱困）；
+           失败则清图 + 朝空旷侧慢挪 8~13cm，再试一次；
+        2) 中心点两次都失败：切左右备点（沿墙面 ±0.30m，单次限 28s），
+           同样每点清图 + 失败慢挪再试一次；
+        3) 全部导航失败：只要距中心 < DETECT_CLOSE_RANGE 就允许就地拍照，
+           由 _detect_at 负责原地对准。
+        """
+        center = GOALS[point]
+        deadline = rospy.get_time() + DETECT_BUDGET
+        for idx, (tag, target) in enumerate(self._detection_targets(center)):
+            for attempt in (1, 2):
+                if rospy.get_time() >= deadline:
+                    rospy.logwarn('[兜底] 本检测点预算 %.0fs 已用完，停止继续试'
+                                  '（%s 第 %d 次）', DETECT_BUDGET, tag, attempt)
+                    break
+                if attempt == 2:
+                    self._clear_costmaps('%s 重试' % tag)
+                    if self._nudge_to_free_side() < ESCAPE_MIN_MOVE:
+                        rospy.logwarn('[兜底] %s 慢挪无效，直接重发目标', tag)
+                if idx == 0 and attempt == 1:
+                    self._clear_costmaps('出发前')
+                    ok = self.goto_via(point)
+                else:
+                    rospy.loginfo('[兜底] 前往%s %s（第 %d 次，超时 %.0fs）',
+                                  tag, target, attempt, DETECT_RETRY_TIMEOUT)
+                    ok = self.goto(target, timeout=DETECT_RETRY_TIMEOUT,
+                                   param_name='_detect_retry_timeout')
+                if ok:
+                    rospy.loginfo('[兜底] %s 到位', tag)
+                    return True
+                dxy, _dyaw = self._pose_error(center)
+                if dxy is not None and dxy <= DETECT_CLOSE_RANGE:
+                    rospy.logwarn('[兜底] %s 未完全到位，但距中心 %.2fm '
+                                  '<= %.2fm，转入就地拍照',
+                                  tag, dxy, DETECT_CLOSE_RANGE)
+                    return True
+                rospy.logwarn('[兜底] %s 第 %d 次失败（余距 %s）', tag, attempt,
+                              'n/a' if dxy is None else '%.2fm' % dxy)
+        pose, _age, _src = self._current_pose(max_age=1.0)
+        dxy = None if pose is None else hypot(pose[0] - center[0],
+                                              pose[1] - center[1])
+        if dxy is not None and dxy <= DETECT_CLOSE_RANGE:
+            rospy.logwarn('[兜底] 三级兜底结束，距中心 %.2fm 仍在拍照范围', dxy)
+            return True
+        return False
+
+    def _detect_at(self, point):
+        """在当前位置对准后拍照识别，并收集线索。成功(含无线索)返回 True。"""
+        center = GOALS[point]
+        pose, _age, src = self._current_pose(max_age=1.0)
+        if pose is None:
+            rospy.logwarn('[检测区] goals[%s] 拿不到位姿（%s），跳过拍照', point, src)
             return False
-        rospy.loginfo('[检测区] goals[%d] 停车偏差 (%+.3f, %+.3f)m，朝向偏差 %.1f°，开始识别',
-                      point, pose[0] - center[0], pose[1] - center[1], yaw_error)
+        dist = hypot(pose[0] - center[0], pose[1] - center[1])
+        if dist > DETECT_CLOSE_RANGE:
+            rospy.logwarn('[检测区] goals[%d] 距中心 %.2fm > %.2fm，超出口袋范围，'
+                          '不拍照', point, dist, DETECT_CLOSE_RANGE)
+            return False
+        self.stop_base()
+        rospy.loginfo('[检测区] goals[%d] 距中心 %.2fm，偏差 (%+.3f, %+.3f)m，'
+                      '开始就地对准 -> 拍照',
+                      point, dist, pose[0] - center[0], pose[1] - center[1])
+        yaw_error = self._align_to_yaw(center[2])
+        if yaw_error is None:
+            rospy.logwarn('[检测区] goals[%d] 对准失败，仍按当前朝向拍照', point)
         detect_result = self.detect_clue()
         if detect_result is None:
             rospy.logwarn('检测点 goals[%s] 未获得识别结果', point)
@@ -1779,6 +1980,26 @@ class NavigationDemo(object):
         self.tts_client('已检测第%d条线索为%d号' % (self.clue, task_id))
         self.clue += 1
         return True
+
+    @log_calls()
+    def mission(self, point):
+        """导航到检测点并识别线索。成功(含无线索)返回 True，导航失败返回 False。
+
+        与旧实现的区别（旧版一次 goto_via 返回 False 就直接跳过并永久放弃该点）：
+          1) 出发前主动清图，清掉上一检测点拍照期间攒下的残影；
+          2) 失败后清图 + 朝空旷侧慢挪 8~13cm 再试一次（仍走 move_base，
+             不用开环 cmd_vel，绝不硬撞）；
+          3) 仍失败则切该墙面左右 ±0.30m 的备用观测点；
+          4) 只要距中心 < DETECT_CLOSE_RANGE(0.60m)，就地慢转对准后照常拍照，
+             不再因为"没完全到容差内"而空手跳过。
+        """
+        rospy.loginfo('导航到检测点 → goals[%s] = %s', point, GOALS[point])
+        if not self._reach_detection_point(point):
+            rospy.logerr('检测点 goals[%s] 三级兜底后仍未进入拍照范围，跳过识别', point)
+            label = POINTS.index(point) + 1 if point in POINTS else point
+            self.tts_client('前往第%s个检测点失败' % label)
+            return False
+        return self._detect_at(point)
 
     # ------------------- 按线索访问任务点 -------------------
     def go_to_task_positions(self):
@@ -1840,19 +2061,24 @@ class NavigationDemo(object):
         rospy.loginfo('检测点完成 %d/%d，收集到线索: %s',
                       ok_points, len(POINTS), self.task_numbers)
 
+        # 不管认到几条线索都必须跑到终点：旧实现这里直接 return，连终点分
+        # 一起丢掉。线索为 0 只影响任务点，不影响终点。
         if not self.task_numbers:
-            rospy.logerr('未收集到任何有效线索，任务终止')
-            self.tts_client('未识别到线索，任务终止')
-            self.stop_base()
-            return
-
-        self.go_to_task_positions()
+            rospy.logerr('未收集到任何有效线索：跳过任务点，直接跑终点（保住终点分）')
+            self.tts_client('未识别到线索，直接前往终点')
+        else:
+            self.go_to_task_positions()
 
         if not self.goto_via(15):
-            rospy.logerr('前往终点失败，停止任务')
-            self.tts_client('前往终点失败')
-            self.stop_base()
-            return
+            # 终点也死磕一次：清图 + 朝空旷侧慢挪后重发，不行才认输
+            rospy.logwarn('第一次前往终点失败，清图 + 慢挪后重试一次')
+            self._clear_costmaps('终点重试')
+            self._nudge_to_free_side()
+            if not self.goto_via(15):
+                rospy.logerr('两次前往终点均失败，停止任务')
+                self.tts_client('前往终点失败')
+                self.stop_base()
+                return
 
         self.end1827()
         self.tts_client('已到达终点')

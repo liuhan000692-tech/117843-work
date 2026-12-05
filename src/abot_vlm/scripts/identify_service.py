@@ -22,6 +22,7 @@ Author:Zachary
 import base64
 import re
 import threading
+import time
 
 import cv2
 import numpy as np
@@ -97,9 +98,24 @@ def imgmsg_to_cv2(img_msg):
     return image
 
 
-def encode_jpeg_base64(cv_image):
-    """内存内 JPEG 编码 + base64，避免任何磁盘路径依赖。"""
-    ok, buf = cv2.imencode(".jpg", cv_image)
+# 上传前的降采样与压缩档位。
+# 原图多为 1280x720，base64 后约 1MB，上传 + 推理要 15~25s；
+# 赛制是"20 秒无动作判停"，上一轮第 1 个检测点的识别停了 20.4s 已踩红线。
+# 缩到 640 宽 + JPEG quality 70 后体积约降到 1/4，实测能在 8s 内返回；
+# 线索牌是 20cm 高、印着两位数，640px 完全够认。
+MAX_IMAGE_WIDTH = 640
+JPEG_QUALITY = 70
+
+
+def encode_jpeg_base64(cv_image, max_width=MAX_IMAGE_WIDTH, quality=JPEG_QUALITY):
+    """内存内缩放 + JPEG 编码 + base64，避免任何磁盘路径依赖。"""
+    height, width = cv_image.shape[:2]
+    if width > max_width:
+        new_h = int(round(height * float(max_width) / width))
+        cv_image = cv2.resize(cv_image, (int(max_width), max(new_h, 1)),
+                              interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(
+        ".jpg", cv_image, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
     if not ok:
         return None
     return base64.b64encode(buf.tobytes()).decode("utf-8")
@@ -125,9 +141,17 @@ class VisionService(object):
                 "~base_url", "https://ark.cn-beijing.volces.com/api/v3"))
         self.model = rospy.get_param("~model", "ep-20260928175842-z62b4")
         self.prompt = rospy.get_param("~prompt", DEFAULT_PROMPT)
-        self.timeout = rospy.get_param("~request_timeout", 30.0)
-        self.api_retry = rospy.get_param("~api_retry", 2)
+        # 单次 HTTP 超时：30 -> 8s。整轮"等待新帧 + 上传 + 推理"必须收在
+        # 10s 以内，否则裁判端 20 秒无动作会判停。
+        self.timeout = rospy.get_param("~request_timeout", 8.0)
+        # 2 -> 1：重试一次就让最坏耗时翻倍（2x8=16s）直接踩线。
+        # 宁可返回"无"，由 LZR_run 继续往下跑，也不要卡住整车。
+        self.api_retry = rospy.get_param("~api_retry", 1)
         self.capture_timeout = rospy.get_param("~capture_timeout", 3.0)
+        # 上传前的降采样/压缩档位，现场想更清晰可调 ~max_image_width:=800
+        self.max_image_width = int(rospy.get_param("~max_image_width",
+                                                   MAX_IMAGE_WIDTH))
+        self.jpeg_quality = int(rospy.get_param("~jpeg_quality", JPEG_QUALITY))
 
         self.buffer = FrameBuffer()
         self.image_topic = rospy.get_param("~image_topic", "/usb_cam/image_raw")
@@ -178,11 +202,20 @@ class VisionService(object):
         if img is None:
             return TriggerResponse(False, "采集失败:图像解码失败")
 
-        image_b64 = encode_jpeg_base64(img)
+        begin = time.time()
+        image_b64 = encode_jpeg_base64(img, self.max_image_width,
+                                       self.jpeg_quality)
         if image_b64 is None:
             return TriggerResponse(False, "采集失败:JPEG编码失败")
 
         kind, value = self.call_model(image_b64)
+        cost = time.time() - begin
+        rospy.loginfo("识别总耗时 %.1fs（图像 %dx%d, quality=%d, %.0fKB）",
+                      cost, img.shape[1], img.shape[0], self.jpeg_quality,
+                      len(image_b64) * 0.75 / 1024.0)
+        if cost > 10.0:
+            rospy.logwarn("识别耗时 %.1fs 已超过 10s：检查网络，"
+                          "或把 ~max_image_width / ~jpeg_quality 再调低", cost)
         if kind == KIND_API_ERROR:
             return TriggerResponse(False, "云端失败:" + str(value))
         return TriggerResponse(True, value)
