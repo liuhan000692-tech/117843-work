@@ -9,6 +9,8 @@
 
 对外接口：
     TfBuffer()                    -> .lookup(target, source, timeout) / .chain(...)
+                                     .age(parent, child)   单条边的到达年龄
+                                     .chain_age(target, source)  整条链最旧动态段年龄
     transform_to_matrix(transform) -> 4x4 numpy
     yaw_of(matrix)                 -> 绕 z 的偏航角(rad)
     norm(frame)                    -> 去掉前导斜杠
@@ -51,18 +53,32 @@ class TfBuffer(object):
     def __init__(self, parent_arrivals=None):
         self.edges = {}
         self.stamp = {}
+        # 来自 /tf_static 的边：latched 只发一次，其"年龄"没有意义，
+        # 判断整条链新鲜度时必须排除
+        self.static_edges = set()
         # 可选：记录每次收到的 (parent, child) 到达时刻，用于统计发布频率
         self.arrivals = parent_arrivals if parent_arrivals is not None else []
         rospy.Subscriber('/tf', TFMessage, self._cb, queue_size=200)
-        rospy.Subscriber('/tf_static', TFMessage, self._cb, queue_size=200)
+        rospy.Subscriber('/tf_static', TFMessage, self._cb_static,
+                         queue_size=200)
 
     def _cb(self, msg):
+        self._store(msg, static=False)
+
+    def _cb_static(self, msg):
+        self._store(msg, static=True)
+
+    def _store(self, msg, static):
         now = rospy.get_time()
         for tr in msg.transforms:
             parent = norm(tr.header.frame_id)
             child = norm(tr.child_frame_id)
             self.edges[child] = (parent, transform_to_matrix(tr.transform))
             self.stamp[(parent, child)] = now
+            if static:
+                self.static_edges.add((parent, child))
+            else:
+                self.static_edges.discard((parent, child))
             self.arrivals.append((parent, child, now))
 
     def lookup(self, target, source, timeout=5.0):
@@ -103,7 +119,37 @@ class TfBuffer(object):
         return names
 
     def age(self, parent, child):
+        """单条边(parent->child)距最近一次收到的秒数；没有该边时返回 None。"""
         key = (norm(parent), norm(child))
         if key not in self.stamp:
             return None
         return rospy.get_time() - self.stamp[key]
+
+    def chain_age(self, target, source):
+        """source→target 整条链上最旧一段"动态"变换的年龄（秒）。
+
+        实车 TF 通常是 map→odom→base_link 这样的多段链，/tf 里没有
+        map→base_link 的直接边，所以 age('map','base_link') 恒为 None，
+        用它判断新鲜度会把几十秒前的旧位姿当成当前位姿。
+        这里沿链回溯，跳过 /tf_static 的边，取动态段里最老的一段：
+          * 链不通 / 某段没有到达时刻 -> None（无法确认新鲜度）
+          * 整条链都是静态边       -> None（没有可用的动态时间戳）
+        """
+        target = norm(target)
+        cur = norm(source)
+        ages = []
+        seen = set()
+        for _ in range(32):
+            if cur == target:
+                return max(ages) if ages else None
+            if cur in seen or cur not in self.edges:
+                return None
+            seen.add(cur)
+            parent = self.edges[cur][0]
+            if (parent, cur) not in self.static_edges:
+                stamp = self.stamp.get((parent, cur))
+                if stamp is None:
+                    return None
+                ages.append(rospy.get_time() - stamp)
+            cur = parent
+        return None

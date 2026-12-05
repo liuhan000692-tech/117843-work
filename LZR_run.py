@@ -151,12 +151,17 @@ TRANSIT_CORRIDOR = {
 # 走廊带宽半宽：车体半宽 0.15 + footprint_padding 0.03 = 0.18m。
 # 改 footprint 或 footprint_padding 时必须同步这里。
 CORRIDOR_HALF_WIDTH = 0.18
-# 位姿新鲜度：超过该秒数就退回 GOALS 里的起点坐标，避免用陈旧定位判路线
+# 位姿新鲜度：TF 链/AMCL 都超过该秒数就认为"无法确认位姿"，
+# 不再拿旧位姿（或预设起点）当直连依据
 CORRIDOR_POSE_MAX_AGE = 2.0
 
 # 超时后的"还要多久"估算用速度：本轮日志前进时轮速反馈中位数 0.07~0.08 m/s，
 # 取 0.07 做保守估计，只用于打印建议值，不参与任何控制。
 TIMEOUT_ETA_SPEED = 0.07
+
+# 到点容差的回退值（参数服务器读不到时使用），与 dwa_local_planner_params.yaml 一致
+DEFAULT_XY_TOL = 0.15
+DEFAULT_YAW_TOL = 0.06
 
 TRANSIT_GATE = {
     11: [(0.95, 2.28), (1.20, 2.30), (1.50, 2.30)],
@@ -195,8 +200,9 @@ class NavigationDemo(object):
         self.grid = None
         # 到点核对用实时 TF（比缓存位姿准，还能给出新鲜度）
         self.tf = TfBuffer()
-        self.xy_tol = None        # 实车生效容差，首次用到时从 rosparam 读
+        self.xy_tol = None        # 实车生效容差，每次诊断时重新读（支持动态调参）
         self.yaw_tol = None
+        self._tol_key = None      # 只在容差值变化时打日志，避免刷屏
         rospy.Subscriber('/amcl_pose', PoseWithCovarianceStamped,
                          self._pose_cb, queue_size=1)
         rospy.Subscriber('/map', OccupancyGrid, self._map_cb, queue_size=1)
@@ -476,21 +482,17 @@ class NavigationDemo(object):
                 return True
             # 起点必须用"实际停车姿态"：上一段失败时车停在半路，拿 GOALS[start]
             # 算出来的"畅通"只代表计划起点，不代表车此刻能不能直着过去。
-            pose, age, src = self._current_pose()
-            if pose is not None and (age is None or age <= CORRIDOR_POSE_MAX_AGE):
-                source = (pose[0], pose[1])
-                origin = '当前位姿(%.2f, %.2f, %s, 年龄 %s)' % (
-                    pose[0], pose[1], src,
-                    'n/a' if age is None else '%.1fs' % age)
-            elif 0 <= start < len(GOALS):
-                source = (GOALS[start][0], GOALS[start][1])
-                origin = '预设 GOALS[%d]' % start
-                rospy.logwarn('[Navi] 位姿不可用或过旧（%s，年龄 %s），走廊判据退回'
-                              '预设起点 GOALS[%d]；这条结论只代表计划起点，'
-                              '实际停车点请在现场核对',
-                              src, 'n/a' if age is None else '%.1fs' % age, start)
-            else:
+            pose, _age, src = self._current_pose(max_age=CORRIDOR_POSE_MAX_AGE)
+            if pose is None:
+                # 位姿确认不了就不判"畅通"：预设起点 GOALS[%d] 只代表计划位置，
+                # 上一段失败后车常停在半路，拿它确认直连会把"没验证"当成"能过"。
+                rospy.logwarn('[Navi] 无法确认当前位姿（%s）；直连走廊判据不可用，'
+                              '按保守策略走中转，不用预设起点 GOALS[%d] 当直连依据。'
+                              '先恢复定位/TF，再判断这段能否直连',
+                              src, start)
                 return True
+            source = (pose[0], pose[1])
+            origin = '当前位姿(%.2f, %.2f, %s)' % (pose[0], pose[1], src)
             target = (GOALS[end][0], GOALS[end][1])
             info = self._corridor_check(source, target)
             if info['blocked']:
@@ -521,36 +523,39 @@ class NavigationDemo(object):
         move_base 无法在原地转向：全局路径一开始就要拐弯，DWA 出不了可行轨迹，
         只能落到 rotate_recovery 整圈转。先给一个与车头同向的短目标，车不用
         转就能先离开停车位。
+
+        返回 (起步点, 状态)：'kick' 给出起步点；'enough' 不需要起步段；
+        'blocked' 余隙不足且车头方向找不到可行起步点，调用方应停止本轮任务。
         """
         if self.start_waypoint:
             values = [float(v) for v in
                       self.start_waypoint.replace(',', ' ').split()]
             if len(values) == 3:
-                return values
+                return values, 'kick'
             rospy.logwarn('~start_waypoint 应为 "x,y,yaw"，已忽略: %s',
                           self.start_waypoint)
-            return None
+            return None, 'enough'
 
         if self.start_kick <= 0:
-            return None
+            return None, 'enough'
 
         deadline = rospy.get_time() + 3.0
         while self.pose is None and rospy.get_time() < deadline:
             rospy.sleep(0.1)
         if self.pose is None:
             rospy.logwarn('[起步] 3s 内没收到 /amcl_pose，跳过起步段')
-            return None
+            return None, 'enough'
 
         x, y, yaw = self.pose
         cl = self.clearance(x, y)
         if cl is None:
             rospy.logwarn('[起步] 没有 /map，无法判断余隙，跳过起步段')
-            return None
+            return None, 'enough'
         if cl >= self.min_turn_clearance:
             rospy.loginfo('[起步] 起点 (%.2f, %.2f) 余隙 %.2fm >= %.2fm，'
                           '可以原地转向，不插起步点',
                           x, y, cl, self.min_turn_clearance)
-            return None
+            return None, 'enough'
 
         candidates = [d for d in (0.80, 0.65, 0.50, 0.35)
                       if d <= self.start_kick + 0.2]
@@ -565,24 +570,32 @@ class NavigationDemo(object):
                 rospy.logwarn('[起步] 起点余隙 %.2fm 不足（< %.2fm），先沿车头 '
                               '%.2fm 走到 (%.2f, %.2f)，余隙 %.2fm，再转向',
                               cl, self.min_turn_clearance, dist, px, py, cl_new)
-                return [px, py, degrees(yaw)]
+                return [px, py, degrees(yaw)], 'kick'
         rospy.logwarn('[起步] 车头 %.2f~%.2fm 内没有余隙 >= %.2fm 的位置'
                       '（各候选点实测 %s）；请人工挪车或重新定位后再启动任务',
                       min(candidates), max(candidates), self.min_turn_clearance,
                       ', '.join(measured))
-        return None
+        return None, 'blocked'
 
     def _run_start_kick(self):
-        """任务开始前的起步段；失败不影响后续流程。"""
-        kick = self._start_kick_point()
-        if kick is None:
-            return False
-        rospy.loginfo('[起步] 起步点: %s', kick)
-        if self.goto(kick, timeout=self.transit_timeout):
+        """任务开始前的起步段。
+
+        返回状态字符串，供调用方区分"不用起步"和"起不来"：
+          'enough'  —— 余隙足够（或无法判断/已关闭），照常发第一个检测点
+          'kick'    —— 已按起步点尝试过；到达与否都不阻塞后续（失败只告警）
+          'blocked' —— 余隙不足且车头方向找不到可用起步点：此时直接发第一个
+                       检测点必然从原地大角度转向，应先人工挪车/重新定位
+        """
+        point, state = self._start_kick_point()
+        if state != 'kick' or point is None:
+            return state
+        rospy.loginfo('[起步] 起步点: %s', point)
+        if self.goto(point, timeout=self.transit_timeout,
+                     param_name='_transit_timeout'):
             rospy.loginfo('[起步] 已离开停车位，继续前往第一个检测点')
-            return True
+            return 'kick'
         rospy.logwarn('[起步] 起步点未到达，仍尝试直接前往检测点')
-        return False
+        return 'kick'
 
     # ------------------- 导航回调 -------------------
     def _done_cb(self, status, result):
@@ -602,32 +615,67 @@ class NavigationDemo(object):
 
     # ------------------- 失败定位 -------------------
     def _tolerances(self):
-        """实车生效的到点容差（读 /move_base/DWAPlannerROS，不是写死值）。
+        """实车生效的到点容差，每次都重新读（支持 dynparam 现场改）。
 
-        回退默认值与 dwa_local_planner_params.yaml 保持一致（位置 0.15m、
-        朝向 0.06rad≈3.4°），避免参数没加载时报出一个假容差。
+        原来只在第一次读，动态把容差改回 0.01 后诊断日志仍报 0.06，
+        会把"只差朝向"的失败误判成"位置也没到"。
+        参数缺失时回退到与 dwa_local_planner_params.yaml 一致的默认值，
+        并在日志里标明"用的是回退值"，避免把默认值当成实车值。
         """
-        if self.xy_tol is None:
-            ns = '/move_base/DWAPlannerROS'
-            self.xy_tol = float(rospy.get_param(ns + '/xy_goal_tolerance', 0.15))
-            self.yaw_tol = float(rospy.get_param(ns + '/yaw_goal_tolerance', 0.06))
-            rospy.loginfo('[Navi] 实车到点容差：位置 %.2fm，朝向 %.2f°（%.3f rad）',
-                          self.xy_tol, degrees(self.yaw_tol), self.yaw_tol)
+        ns = '/move_base/DWAPlannerROS'
+        notes = []
+        xy = rospy.get_param(ns + '/xy_goal_tolerance', None)
+        if xy is None:
+            xy = DEFAULT_XY_TOL
+            notes.append('位置用回退默认 %.2fm' % xy)
+        yaw = rospy.get_param(ns + '/yaw_goal_tolerance', None)
+        if yaw is None:
+            yaw = DEFAULT_YAW_TOL
+            notes.append('朝向用回退默认 %.3frad' % yaw)
+        self.xy_tol = float(xy)
+        self.yaw_tol = float(yaw)
+        key = (round(self.xy_tol, 4), round(self.yaw_tol, 4), tuple(notes))
+        if key != self._tol_key:
+            self._tol_key = key
+            rospy.loginfo('[Navi] 当前到点容差：位置 %.2fm，朝向 %.2f°（%.3f rad）%s',
+                          self.xy_tol, degrees(self.yaw_tol), self.yaw_tol,
+                          ('（%s）' % '；'.join(notes)) if notes else '')
         return self.xy_tol, self.yaw_tol
 
-    def _current_pose(self):
-        """返回 (位姿, 年龄s, 来源)。优先实时 TF，退回缓存 /amcl_pose。"""
+    def _current_pose(self, max_age=None):
+        """返回 (位姿, 年龄s, 来源)；max_age 给定时过期即视为不可用。
+
+        TF 是多段链（map→odom→base_link），/tf 里没有 map→base_link 的直接边，
+        对单条边取 age() 恒为 None；这里的年龄取自 chain_age()（整条链最旧的
+        动态段），静态边不计入。TF 过期时再试新鲜 AMCL 缓存；
+        两者都不可用时返回 (None, None, 原因)，调用方不得据此判"畅通"。
+        """
+        tf_note = 'TF 不可用'
         if self.tf is not None:
             mat = self.tf.lookup('map', 'base_link', 0.1)
             if mat is not None:
-                pose = (mat[0, 3], mat[1, 3], degrees(yaw_of(mat)))
-                return pose, self.tf.age('map', 'base_link'), 'map->base_link'
+                age = self.tf.chain_age('map', 'base_link')
+                if age is None:
+                    tf_note = 'TF 链无动态时间戳（无法确认新鲜度）'
+                elif max_age is None or age <= max_age:
+                    return ((mat[0, 3], mat[1, 3], degrees(yaw_of(mat))), age,
+                            'map->base_link(链上最旧一段 %.2fs)' % age)
+                else:
+                    tf_note = 'TF 链最旧一段 %.1fs 已过期' % age
+
+        amcl_note = 'AMCL 缓存不可用'
         if self.pose is not None:
             age = None if self.pose_time is None else rospy.get_time() - self.pose_time
-            return ((self.pose[0], self.pose[1], degrees(self.pose[2])),
-                    age, 'AMCL缓存(header.stamp=%.3f)' % self.pose_stamp.to_sec()
-                    if self.pose_stamp is not None else 'AMCL缓存')
-        return None, None, None
+            src = ('AMCL缓存(header.stamp=%.3f)' % self.pose_stamp.to_sec()
+                   if self.pose_stamp is not None else 'AMCL缓存')
+            if age is None:
+                amcl_note = 'AMCL 缓存缺接收时刻'
+            elif max_age is None or age <= max_age:
+                return ((self.pose[0], self.pose[1], degrees(self.pose[2])), age,
+                        '%s 年龄 %.2fs' % (src, age))
+            else:
+                amcl_note = 'AMCL 缓存 %.1fs 已过期' % age
+        return None, None, '%s；%s' % (tf_note, amcl_note)
 
     def _pose_error(self, target):
         """返回 (到目标的位置偏差 m, 朝向偏差 °)；拿不到位姿时返回 (None, None)。"""
@@ -659,10 +707,10 @@ class NavigationDemo(object):
             hint += '；move_base 报 Failed to find a valid control，' \
                     '说明该姿态下局部无可行轨迹（先查近障，再核对 min_vel_theta）'
         elif 'plan' in text:
-            hint += '；move_base 报 Failed to find a valid plan，' \
-                    '说明全局路径根本不存在：先查全局代价地图上的起点格与' \
-                    '目标格是否被占用/未知（RViz 勾选 Global Costmap 的 costmap 层），' \
-                    '再看 allow_unknown 与目标点是否被新挡板围死'
+            hint += '；move_base 报 Failed to find a valid plan：本次全局规划未生成' \
+                    '有效路径。先查全局代价地图上的起点格与目标格是否被占用/未知' \
+                    '（RViz 勾选 Global Costmap 的 costmap 层），' \
+                    '再看起终点之间是否被新挡板围死、allow_unknown 是否过严'
         rospy.logwarn('[Navi] 失败段（%s）：位置偏差 %.2fm/容差 %.2f，'
                       '朝向偏差 %.1f°/容差 %.2f°，%s 年龄 %s，当前点余隙 %s → %s',
                       why, dxy, xy_tol, dyaw, degrees(yaw_tol), src,
@@ -695,10 +743,15 @@ class NavigationDemo(object):
                           'goal_accuracy.py 复核，再判断下一段从什么姿态出发')
 
     # ------------------- 导航到目标点 -------------------
-    def goto(self, p, timeout=None):
-        """导航到 [x, y, yaw]；成功返回 True，超时/失败/取消返回 False。"""
+    def goto(self, p, timeout=None, param_name='_goal_timeout'):
+        """导航到 [x, y, yaw]；成功返回 True，超时/失败/取消返回 False。
+
+        param_name 只用于超时建议文案：直连段由 _goal_timeout 控制，
+        中转/起步段由 _transit_timeout 控制，推荐错参数改了也不生效。
+        """
         timeout = self.goal_timeout if timeout is None else timeout
-        rospy.loginfo('[Navi] 前往目标点: %s（超时 %.0fs）', p, timeout)
+        rospy.loginfo('[Navi] 前往目标点: %s（超时 %.0fs，参数 %s）',
+                      p, timeout, param_name)
         goal = MoveBaseGoal()
         goal.target_pose.header.frame_id = 'map'
         goal.target_pose.header.stamp = rospy.Time.now()
@@ -716,20 +769,23 @@ class NavigationDemo(object):
 
         finished = self.move_base.wait_for_result(rospy.Duration(timeout))
         if not finished:
-            dxy, _dyaw = self._pose_error(p)
+            # 顺序很重要：先取消并停车，再查位姿/打日志。
+            # 反过来时，TF 查询与日志耗时期间旧目标仍在执行，车会继续动。
             self.move_base.cancel_goal()
-            rospy.logwarn('[Navi] 导航超时(%.0fs)，已取消目标: %s', timeout, p)
+            self.stop_base()
+            rospy.logwarn('[Navi] 导航超时(%.0fs)，已取消目标并停车: %s', timeout, p)
+            dxy, _dyaw = self._pose_error(p)
             if dxy is not None:
                 eta = dxy / TIMEOUT_ETA_SPEED
-                suggest = max(eta * 1.6 + 10.0, timeout + 5.0)
-                rospy.logwarn('[Navi] 超时剩余 %.2fm；按 %.2fm/s 估算纯直行还需约 '
-                              '%.0fs。若取消前一直在接近目标 → %s 有效，'
-                              '先把 _goal_timeout 试到 %.0f；'
-                              '若取消前 cmd 长期为 0（零速度/反复规划失败）→ 加时无效，'
-                              '先查该点通路与障碍',
-                              dxy, TIMEOUT_ETA_SPEED, eta,
-                              '_goal_timeout:=%.0f' % suggest, suggest)
-            self.stop_base()
+                margin = max(8.0, 0.25 * (timeout + eta))
+                suggest = timeout + eta + margin
+                rospy.logwarn('[Navi] 超时剩余 %.2fm；按 %.2fm/s 估算直线还需约 %.0fs，'
+                              '建议 %s:=%.0f'
+                              '（已用 %.0fs + 预计 %.0fs + 转弯/减速余量 %.0fs）。'
+                              '只有"取消前一直在接近目标"时加时才有效；'
+                              '若 cmd 长期为 0，加时只会在原地多等，先查该点通路',
+                              dxy, TIMEOUT_ETA_SPEED, eta, param_name, suggest,
+                              timeout, eta, margin)
             self._log_goal_failure(p, '超时 %.0fs' % timeout)
             return False
 
@@ -763,7 +819,8 @@ class NavigationDemo(object):
         rospy.loginfo('[Navi] goals[%s] 走中转路线，共 %d 段', index, len(waypoints))
         for i, wp in enumerate(waypoints):
             rospy.loginfo('[Navi] 中转点 %d/%d: %s', i + 1, len(waypoints), wp)
-            if self.goto(wp, timeout=self.transit_timeout):
+            if self.goto(wp, timeout=self.transit_timeout,
+                         param_name='_transit_timeout'):
                 continue
             self.move_base.cancel_all_goals()
             self.stop_base()
@@ -853,8 +910,17 @@ class NavigationDemo(object):
         self.tts_client('比赛开始')
         rospy.sleep(0.5)
 
-        # 起点余隙不足时先直行一小段，避免"一发目标就整圈转"
-        self._run_start_kick()
+        # 起点余隙不足时先直行一小段，避免"一发目标就整圈转"。
+        # 'blocked' 与 'enough' 必须区分：余隙本来就够（或已关闭起步段）时
+        # 继续发第一个检测点是对的；余隙不够又找不到起步点还硬发，只会
+        # 从原地大角度转向、再落到整圈旋转恢复。
+        kick_state = self._run_start_kick()
+        if kick_state == 'blocked':
+            rospy.logerr('[起步] 起点余隙不足且车头方向无可用起步点；'
+                         '本轮不发送第一个检测点，请人工挪车或重新定位后重启任务')
+            self.tts_client('起点余隙不足，请人工挪车')
+            self.stop_base()
+            return
 
         ok_points = 0
         for i, p in enumerate(POINTS):
