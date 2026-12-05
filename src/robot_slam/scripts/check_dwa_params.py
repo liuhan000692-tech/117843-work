@@ -106,6 +106,22 @@ def main():
         else:
             print('  → 一致')
 
+    # 倒车
+    vx_min = getp(ns, 'min_vel_x')
+    min_trans = getp(ns, 'min_vel_trans')
+    print('\n[倒车]')
+    print('  min_vel_x     : %s' % vx_min)
+    if vx_min is None:
+        print('  → 读不到，无法判断')
+    elif float(vx_min) >= 0.0:
+        print('  → 不采样倒车：窄处只能前进/原地转，脱困手段只剩 rotate_recovery')
+    else:
+        print('  → 允许倒车，最大后退 %.2f m/s' % abs(float(vx_min)))
+        if min_trans is not None and abs(float(vx_min)) < float(min_trans):
+            problems.append('|min_vel_x| < min_vel_trans，倒车样本会被放大')
+            print('  [警告] |min_vel_x| < min_vel_trans(%.2f)，倒车样本会被'
+                  '按比例放大到 min_vel_trans' % float(min_trans))
+
     # 横移
     vy_max = getp(ns, 'max_vel_y')
     vy_min = getp(ns, 'min_vel_y')

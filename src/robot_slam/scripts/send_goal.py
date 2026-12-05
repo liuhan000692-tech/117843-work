@@ -15,6 +15,9 @@
   python3 send_goal.py --rotate 30 --timeout 20
   python3 send_goal.py --frame base_link --x 0 --y 0 --yaw 30
 
+  # 车后方 0.35m、朝向不变（验证倒车链路；先 dynparam 放开 min_vel_x）
+  python3 send_goal.py --frame base_link --x=-0.35 --y=0 --yaw=0 --timeout 25
+
 frame=base_link 时目标按"发目标那一刻的车体位姿"换算成 map 再算残差，
 所以结束偏差仍然是 map 坐标系下的位置与朝向。
 
@@ -35,6 +38,9 @@ from geometry_msgs.msg import PoseWithCovarianceStamped
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# 实车生效的到点容差；main() 里用 rosparam 覆盖（日志里的写死值常常对不上实车）
+TOL = {'xy': 0.15, 'yaw_deg': 0.57}
 
 STATUS_NAME = {
     GoalStatus.PENDING: 'PENDING', GoalStatus.ACTIVE: 'ACTIVE',
@@ -169,9 +175,11 @@ def report_error(watcher, expect, desc):
     if dxy is None:
         print('  结束偏差: 未收到 /amcl_pose，无法计算')
         return
-    if dxy <= 0.15 and dyaw > 3.0:
-        tail = '  ← 位置已在 0.15m 容差内，只差朝向没收敛'
-    elif dxy <= 0.15:
+    tol_xy = TOL['xy']
+    tol_yaw = TOL['yaw_deg']
+    if dxy <= tol_xy and dyaw > 3.0:
+        tail = '  ← 位置已在 %.2fm 容差内，只差朝向没收敛（容差 %.2f°）' % (tol_xy, tol_yaw)
+    elif dxy <= tol_xy:
         tail = '  ← 位置与朝向都在容差内'
     else:
         tail = '  ← 位置还没到，先查该点能否通行/转出去'
@@ -212,7 +220,7 @@ def report(watcher, tag, req, expect, timeout, finished, state, reason, elapsed)
         print('    - 看 nav-log 标签页：有 [恢复动作] 就是旋转恢复，'
               '有 [停滞] 就是 DWA 给不出速度')
     print('    - 若"位置已在容差内、只差朝向"：核对目标 yaw 是否对准下一段，'
-          '当前 yaw_goal_tolerance=0.01rad(0.57°) 很紧')
+          '当前实车 yaw_goal_tolerance=%.3f° 很紧' % TOL['yaw_deg'])
     return 3
 
 
@@ -261,6 +269,12 @@ def main():
     if not client.wait_for_server(rospy.Duration(30)):
         print('[失败] move_base 未就绪，先确认 navigation.launch 已启动')
         return 1
+
+    ns = '/move_base/DWAPlannerROS'
+    TOL['xy'] = float(rospy.get_param(ns + '/xy_goal_tolerance', 0.15))
+    TOL['yaw_deg'] = math.degrees(
+        float(rospy.get_param(ns + '/yaw_goal_tolerance', 0.01)))
+    print('实车到点容差: 位置 %.2fm，朝向 %.2f°' % (TOL['xy'], TOL['yaw_deg']))
 
     watcher = PoseWatch()
     rospy.sleep(0.3)  # 等一帧 /amcl_pose，失败时才能给出偏差

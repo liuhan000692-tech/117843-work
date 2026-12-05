@@ -9,8 +9,14 @@ DWAPlannerROS:
   #   rosparam get /move_base/DWAPlannerROS/max_vel_x
   # 核对实车生效值（车上日志可能带了仓库版没有的诊断改动）。
   max_vel_x: 0.15
-  # 常规巡航不采样倒车（原 -0.4 会让"DWA 一次倒车"看起来像莫名后退）
-  min_vel_x: 0.0
+  # 允许低速倒车：窄处/贴障时多一个脱困选择（只前进 + 只能原地转时，
+  # 一旦车头方向被挡就只剩 rotate_recovery）。
+  # 底盘能接收负 linear.x；务必先做可撤销对照：
+  #   rosrun dynamic_reconfigure dynparam set /move_base/DWAPlannerROS min_vel_x -0.08
+  # 空旷处发"车后方 0.35m、朝向不变"，确认 cmd.vx / wheel.vx / 实车三者都后退，
+  # 再把本行写成 -0.08。停用只需把这里改回 0.0。
+  # 绝对值需 > min_vel_trans(0.05)，否则样本会被放大到 min_vel_trans。
+  min_vel_x: -0.08
 
   # 横移：完全禁用。
   # Melodic 下 vy_samples: 0 并不会关闭横移采样（实测仍出现 vy=0.20），

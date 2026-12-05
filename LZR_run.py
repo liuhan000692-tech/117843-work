@@ -22,14 +22,22 @@ Author:Zachary
 '''
 import actionlib
 import numpy as np
+import os
 import rospy
+import sys
 from actionlib_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from math import atan2, cos, degrees, hypot, pi, sin
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import String
-from std_srvs.srv import Trigger
+
+# 到点核对要用 map->base_link 的实时值与新鲜度，复用仓库里的 tf_lite
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'src', 'robot_slam', 'scripts'))
+from tf_lite import TfBuffer, yaw_of  # noqa: E402
+
+from std_srvs.srv import Trigger  # noqa: E402
 
 # 自定义 TTS 语音播报服务接口
 from TTS_audio.srv import StringService, StringServiceRequest
@@ -78,7 +86,10 @@ GOALS = [
 # 下表针对 goals[10] 检测点4 -> goals[11] 检测点3：
 #   * 起点朝 180°，而两点直连方向约 39°，直连在 (0.88, 2.24) 被中央挡板挡住
 #     （route_check.py 实测最小余隙 0.000m）；
-#   * 首段先向南退半步（0.30, 1.30），把起步转向从 141° 降到 94°；
+#   * 首段先向南退半步（0.30, 1.30），行进方向约 -86°，起步转向从 141° 降到 94°；
+#   * 第一点朝向取 -45°，与下一段 (0.30,1.30)->(0.76,0.84) 的方向一致，
+#     让车在该点就对准下一段，避免"到点后再原地转 45°"；
+#   * 第二点保留 0°，接后面向东的路线；
 #   * 之后沿南侧通道东行、再北上东侧通道，全程最小余隙 0.24m（> 车体外接
 #     半径 0.234m），五段中转均为 0.3~1.6m 的短直行，合计约 5.1m。
 #
@@ -90,7 +101,7 @@ GOALS = [
 #   python3 LZR_run.py _enable_transit:=false
 TRANSIT = {
     11: [
-        [0.30, 1.30, -90.0],    # 起步点：先向南半步，留出转向余地
+        [0.30, 1.30, -45.0],    # 起步点：先向南半步，提前对准下一段
         [0.76, 0.84, 0.0],      # 绕过中央挡板南端
         [2.24, 0.84, 0.0],      # 沿南侧通道东行
         [2.38, 1.12, 90.0],     # 拐进东侧通道
@@ -120,8 +131,14 @@ class NavigationDemo(object):
         self.start_waypoint = rospy.get_param('~start_waypoint', '')
 
         # 起点位姿与静态地图：判断"能不能原地转向"，并自动生成起步点
-        self.pose = None
+        self.pose = None          # 最近一次 /amcl_pose: (x, y, yaw_rad)
+        self.pose_time = None     # 收到该位姿的本机时刻
+        self.pose_stamp = None    # 该位姿的 header.stamp
         self.grid = None
+        # 到点核对用实时 TF（比缓存位姿准，还能给出新鲜度）
+        self.tf = TfBuffer()
+        self.xy_tol = None        # 实车生效容差，首次用到时从 rosparam 读
+        self.yaw_tol = None
         rospy.Subscriber('/amcl_pose', PoseWithCovarianceStamped,
                          self._pose_cb, queue_size=1)
         rospy.Subscriber('/map', OccupancyGrid, self._map_cb, queue_size=1)
@@ -230,6 +247,8 @@ class NavigationDemo(object):
         q = msg.pose.pose.orientation
         # 仅绕 z 轴的旋转，yaw = 2*atan2(qz, qw)
         self.pose = (p.x, p.y, 2.0 * atan2(q.z, q.w))
+        self.pose_time = rospy.get_time()
+        self.pose_stamp = msg.header.stamp
 
     def _map_cb(self, msg):
         info = msg.info
@@ -344,47 +363,88 @@ class NavigationDemo(object):
         pass
 
     # ------------------- 失败定位 -------------------
+    def _tolerances(self):
+        """实车生效的到点容差（读 /move_base/DWAPlannerROS，不是写死值）。"""
+        if self.xy_tol is None:
+            ns = '/move_base/DWAPlannerROS'
+            self.xy_tol = float(rospy.get_param(ns + '/xy_goal_tolerance', 0.15))
+            self.yaw_tol = float(rospy.get_param(ns + '/yaw_goal_tolerance', 0.01))
+            rospy.loginfo('[Navi] 实车到点容差：位置 %.2fm，朝向 %.2f°（%.3f rad）',
+                          self.xy_tol, degrees(self.yaw_tol), self.yaw_tol)
+        return self.xy_tol, self.yaw_tol
+
+    def _current_pose(self):
+        """返回 (位姿, 年龄s, 来源)。优先实时 TF，退回缓存 /amcl_pose。"""
+        if self.tf is not None:
+            mat = self.tf.lookup('map', 'base_link', 0.1)
+            if mat is not None:
+                pose = (mat[0, 3], mat[1, 3], degrees(yaw_of(mat)))
+                return pose, self.tf.age('map', 'base_link'), 'map->base_link'
+        if self.pose is not None:
+            age = None if self.pose_time is None else rospy.get_time() - self.pose_time
+            return ((self.pose[0], self.pose[1], degrees(self.pose[2])),
+                    age, 'AMCL缓存(header.stamp=%.3f)' % self.pose_stamp.to_sec()
+                    if self.pose_stamp is not None else 'AMCL缓存')
+        return None, None, None
+
     def _pose_error(self, target):
         """返回 (到目标的位置偏差 m, 朝向偏差 °)；拿不到位姿时返回 (None, None)。"""
-        if self.pose is None:
+        pose, _age, _src = self._current_pose()
+        if pose is None:
             return None, None
-        x, y, yaw = self.pose
+        x, y, yaw_deg = pose
         dxy = hypot(target[0] - x, target[1] - y)
-        dyaw = (target[2] / 180.0 * pi - yaw + pi) % (2 * pi) - pi
-        return dxy, abs(degrees(dyaw))
+        dyaw = (target[2] - yaw_deg + 180.0) % 360.0 - 180.0
+        return dxy, abs(dyaw)
 
     def _log_goal_failure(self, target, why, reason=''):
         """失败时打印位姿偏差，区分"转不出去"和"只差朝向没收敛"。"""
-        dxy, dyaw = self._pose_error(target)
-        if dxy is None:
-            rospy.logwarn('[Navi] 失败段（%s）：未收到 /amcl_pose，无法给出偏差', why)
+        pose, age, src = self._current_pose()
+        if pose is None:
+            rospy.logwarn('[Navi] 失败段（%s）：拿不到 map->base_link，无法给出偏差', why)
             return
-        cl = self.clearance(self.pose[0], self.pose[1])
-        if dxy <= 0.15 and dyaw > 3.0:
-            hint = '位置已在 0.15m 容差内、只差朝向没收敛'
-        elif dxy <= 0.15:
-            hint = '位置和朝向都在容差内'
+        dxy, dyaw = self._pose_error(target)
+        xy_tol, yaw_tol = self._tolerances()
+        cl = self.clearance(pose[0], pose[1])
+        if dxy <= xy_tol and dyaw > degrees(yaw_tol):
+            hint = '位置已在容差内、只差朝向没收敛'
+        elif dxy <= xy_tol:
+            hint = '位置和朝向都在容差内（SUCCEEDED 却报失败，多为 preempt）'
         else:
             hint = '位置还没到，先查该点两侧/车角扫掠范围内有无近障'
         if 'control' in (reason or '').lower():
             hint += '；move_base 报 Failed to find a valid control，' \
                     '说明该姿态下局部无可行轨迹（先查近障，再核对 min_vel_theta）'
-        rospy.logwarn('[Navi] 失败段（%s）：位置偏差 %.2fm，朝向偏差 %.1f°，'
-                      '当前点余隙 %s → %s',
-                      why, dxy, dyaw,
+        rospy.logwarn('[Navi] 失败段（%s）：位置偏差 %.2fm/容差 %.2f，'
+                      '朝向偏差 %.1f°/容差 %.2f°，%s 年龄 %s，当前点余隙 %s → %s',
+                      why, dxy, xy_tol, dyaw, degrees(yaw_tol), src,
+                      'n/a' if age is None else '%.2fs' % age,
                       '未知' if cl is None else '%.2fm' % cl, hint)
 
     def _log_arrival(self, target):
-        """到点残差：SUCCEEDED 只说明进了容差，残差才知道偏多少。"""
-        dxy, dyaw = self._pose_error(target)
-        if dxy is None:
+        """到点核对：按实车容差判断"容差内/超出容差"，并记录位姿新鲜度。
+
+        SUCCEEDED 只说明 move_base 判过，不等于当前这一帧位姿也在容差内；
+        位姿年龄大或超出容差时，说明拿到的不是判定用的那一帧。
+        """
+        pose, age, src = self._current_pose()
+        if pose is None:
+            rospy.logwarn('[Navi] 到点核对：拿不到 map->base_link，跳过')
             return
-        rospy.loginfo('[Navi] 到点残差：位置 %.2fm（容差 0.15），朝向 %.1f°（容差 0.6°）',
-                      dxy, dyaw)
-        if dxy > 0.10:
-            rospy.logwarn('[Navi] 位置残差 %.2fm 已贴近容差上沿；'
-                          '连续三次都偏同一侧时，先用 goal_accuracy.py 分清'
-                          '定位误差与打滑，再动参数', dxy)
+        dxy, dyaw = self._pose_error(target)
+        xy_tol, yaw_tol = self._tolerances()
+        ok_xy = dxy <= xy_tol
+        ok_yaw = dyaw <= degrees(yaw_tol)
+        rospy.loginfo('[Navi] 到点核对：%s (%.2f, %.2f, %.1f°)，位姿年龄 %s；'
+                      '残差 位置 %.2fm/容差 %.2f，朝向 %.1f°/容差 %.2f° → %s',
+                      src, pose[0], pose[1], pose[2],
+                      'n/a' if age is None else '%.2fs' % age,
+                      dxy, xy_tol, dyaw, degrees(yaw_tol),
+                      '容差内' if (ok_xy and ok_yaw) else '超出容差')
+        if not (ok_xy and ok_yaw):
+            rospy.logwarn('[Navi] 到达却被判为超出容差：多数是拿到的位姿不是判定'
+                          '那一帧（AMCL 跳动/年龄偏大）。该点实际停位请用 '
+                          'goal_accuracy.py 复核，再判断下一段从什么姿态出发')
 
     # ------------------- 导航到目标点 -------------------
     def goto(self, p, timeout=None):
