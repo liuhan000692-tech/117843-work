@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 '''
-地图区域工具：统计或清除指定世界坐标矩形内的占用栅格。
+地图区域工具：统计、清除或补写指定世界坐标矩形内的占用栅格。
 
-用途（对应"排查中央折线状假障碍"）：
+用途：
   1. report —— 统计矩形内的占用格数量/占比，用来确认地图文件里是否
      真的带那片障碍，以及范围有多大；
   2. clear  —— 把该矩形内的栅格改写为空闲(254)或未知(205)，另存为
-     新地图（默认 field_clear），再用 config/local.env 的 MAP_NAME 试用。
+     新地图（默认 field_clear），再用 config/local.env 的 MAP_NAME 试用；
+  3. mark   —— 把实测挡板位置补写成占用格（值 0），另存为新地图
+     （默认 <原名>_with_barriers）。底图（如 my_map2）把挡板擦掉了、
+     但现场挡板确实存在时用这个：让静态地图重新带上挡板，
+     全局规划与 TRANSIT 判据才会绕开它。
 
 用法：
   # 看 my_map 中央区域 (x 0.86~2.14, y 1.02~3.14) 有多少占用格
@@ -22,7 +26,18 @@
   # 擦除后按"未知"填充（让规划器避开而不是当作可通行）
   ... --clear --fill unknown
 
+  # 现场挡板实测：(x 1.02~1.16, y 1.95~2.62)，补进 my_map2
+  # -> 生成 my_map2_with_barriers.pgm/.yaml（原点/分辨率与原图一致）
+  python3 map_region_tool.py --map src/robot_slam/maps/my_map2.yaml \
+          --mark --x0 1.02 --y0 1.95 --x1 1.16 --y1 2.62
+
+  # 挡板端头/底座比板面宽，可再用第二个矩形补一次（--out 指向同一份）
+  python3 map_region_tool.py --map src/robot_slam/maps/my_map2_with_barriers.yaml \
+          --mark --x0 0.98 --y0 1.92 --x1 1.20 --y1 2.65 \
+          --out my_map2_with_barriers
+
 注意：这是离线改图，改完必须现场复核（激光是否贴合、目标点是否连通）。
+      my_map2 的 origin/resolution 必须保持不变，否则 GOALS 坐标全部失效。
 '''
 import argparse
 import os
@@ -105,10 +120,12 @@ def save_map(img, yaml_info, src_yaml, out_base):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='地图区域统计 / 清除')
+    parser = argparse.ArgumentParser(description='地图区域统计 / 清除 / 补写')
     parser.add_argument('--map', default='src/robot_slam/maps/my_map.yaml')
     parser.add_argument('--report', action='store_true')
     parser.add_argument('--clear', action='store_true')
+    parser.add_argument('--mark', action='store_true',
+                        help='把矩形写成占用格（按实测挡板位置补回地图）')
     parser.add_argument('--x0', type=float, required=True)
     parser.add_argument('--y0', type=float, required=True)
     parser.add_argument('--x1', type=float, required=True)
@@ -116,6 +133,8 @@ def main():
     parser.add_argument('--fill', choices=sorted(FILL), default='free')
     parser.add_argument('--out', default='field_clear')
     args = parser.parse_args()
+    if args.mark and args.clear:
+        parser.error('--mark 与 --clear 不能同时使用')
 
     img, res, origin, info, image = load_map(args.map)
     print('地图文件: %s' % image)
@@ -127,7 +146,7 @@ def main():
              region[0], region[1], region[2], region[3]))
     occ, total = report(img, region)
 
-    if not args.clear:
+    if not (args.clear or args.mark):
         if occ > 0:
             print('\n结论: 该地图文件内确实存在 %d 个占用格。' % occ)
             print('      若现场已清空，可加 --clear 生成 %s.yaml 后试用。' % args.out)
@@ -136,18 +155,36 @@ def main():
                   'RViz 里的障碍来自实时层(LaserScan/代价地图)或另一份地图。')
         return 0
 
-    value = FILL[args.fill]
+    if args.mark:
+        # 默认输出名跟随原图，避免误写成 field_clear
+        if args.out == 'field_clear':
+            args.out = os.path.splitext(
+                os.path.basename(args.map))[0] + '_with_barriers'
+        value = 0                      # PGM 黑 = 占用
+        action = '补写'
+    else:
+        value = FILL[args.fill]
+        action = '清除'
+
     new_img = img.copy()
     r0, r1, c0, c1 = region
     new_img[r0:r1, c0:c1] = value
     after = int((new_img[r0:r1, c0:c1] <= OCC_THRESHOLD).sum())
     pgm_path, yaml_path = save_map(new_img, info, args.map, args.out)
-    print('\n已清除 %d 个占用格（填充值 %d = %s）'
-          % (occ - after, value, args.fill))
+    if args.mark:
+        print('\n已%s %d 个占用格（矩形内现有占用格 %d 个）'
+              % (action, after, after))
+    else:
+        print('\n已%s %d 个占用格（填充值 %d = %s）'
+              % (action, occ - after, value, args.fill))
     print('  新地图: %s' % pgm_path)
     print('  新配置: %s' % yaml_path)
     print('  试用:  在 config/local.env 里设置 MAP_NAME="%s.yaml"' % args.out)
-    print('  提醒:   换图后必须重新核对初始位姿与全部目标点坐标。')
+    if args.mark:
+        print('  提醒:   矩形落在可通行区中间时会把通道堵死；')
+        print('          用 route_check.py --from 10 --to 11 --map %s.yaml 复核' % args.out)
+    else:
+        print('  提醒:   换图后必须重新核对初始位姿与全部目标点坐标。')
     return 0
 
 

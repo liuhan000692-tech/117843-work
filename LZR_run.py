@@ -16,8 +16,10 @@ Author:Zachary
   * 每次启动重置 clue / task_numbers，重复触发不会沿用上次线索。
   * 需要绕行的路段走 TRANSIT 表的中转点（goto_via），每段单独计时；出口段
     失败就取消目标、停车、记录位姿偏差并放弃该目标，不再改发远端目标。
-  * 中转点只对"地图上确实还有挡板"的路段生效（TRANSIT_GATE 判据）：底图把
-    挡板擦掉后会自动直连，不必再改 config/local.env 的 MISSION_ARGS。
+  * 中转点只对"底图上确实被挡"的路段生效（TRANSIT_GATE 判据格 +
+    TRANSIT_CORRIDOR 直连走廊采样）：底图把挡板擦掉后会自动直连；反过来，
+    现场还有挡板就必须加载补写过挡板的底图（my_map2_with_barriers.yaml），
+    否则静态地图看不见它，只能等局部代价地图事后避让，撞点必然慢半拍。
   * 任务开始前读 /amcl_pose 与 /map 计算起点余隙：小于车体外接半径(默认
     0.234m) 时原地转不出去，先沿车头方向直行 0.35~0.80m 再转向（起步段）。
   * 视觉服务返回 success=False（采集失败/云端失败）时按"无线索"处理并记录原因。
@@ -113,10 +115,21 @@ TRANSIT = {
     ],
 }
 
-# 绕行前提判定：这些栅格在 my_map.yaml 里是中央挡板（挡住 10->11 直连），
-# 在 my_map2.yaml 里已被擦除。运行时读 /map 核对：只要这些点全空，就说明当前
-# 地图没有挡板，TRANSIT 自动跳过、直接发目标，不用改 config/local.env。
-# 强制走/不走绕行仍可用 _enable_transit:=true|false 覆盖。
+# 绕行前提判定（两条互补，任一命中就走中转）：
+#   1) TRANSIT_CORRIDOR：沿"起点 -> 目标"直连中心线每 0.05 m 采一格，任何一格
+#      被静态地图占用，就说明直连被挡。它不依赖固定坐标，挡板挪了位置也能判到；
+#   2) TRANSIT_GATE：显式采样点，补走廊判据可能漏掉的薄板端头/底座。
+#
+# 关键前提是"挡板必须在静态地图上"。my_map2.yaml 把挡板擦掉了，此时两条判据
+# 都为空——现场挡板还在就必须改用补写过挡板的底图：
+#   python3 src/robot_slam/scripts/map_region_tool.py --map .../my_map2.yaml \
+#           --mark --x0 X0 --y0 Y0 --x1 X1 --y1 Y1
+#   -> 生成 my_map2_with_barriers.yaml，再把它写进 config/local.env 的 MAP_NAME
+# 否则全局规划只会靠局部代价地图的实时激光，撞点永远慢半拍。
+TRANSIT_CORRIDOR = {
+    11: (10, 11),    # 检测点4 -> 检测点3 的直连走廊
+}
+
 TRANSIT_GATE = {
     11: [(0.95, 2.28), (1.20, 2.30), (1.50, 2.30)],
 }
@@ -307,25 +320,59 @@ class NavigationDemo(object):
         value = self._cell_value(x, y)
         return value is not None and value >= 50
 
-    def _transit_needed(self, index):
-        """当前地图上挡板还在不在：在 → 需要绕行；不在 → 直连。
+    def _corridor_blocked(self, pair, step=0.05):
+        """直连走廊采样：返回线路上被占用的点（最多保留全部，用于计数）。"""
+        start, end = pair
+        if not (0 <= start < len(GOALS) and 0 <= end < len(GOALS)):
+            return []
+        x0, y0 = GOALS[start][0], GOALS[start][1]
+        x1, y1 = GOALS[end][0], GOALS[end][1]
+        length = hypot(x1 - x0, y1 - y0)
+        if length < 1e-6:
+            return []
+        count = max(2, int(length / step) + 1)
+        blocked = []
+        for i in range(count):
+            t = i / float(count - 1)
+            x = x0 + (x1 - x0) * t
+            y = y0 + (y1 - y0) * t
+            if self._is_occupied(x, y):
+                blocked.append((x, y))
+        return blocked
 
-        只有 TRANSIT_GATE 里登记过的路段才做这个判断，其余路段保持原逻辑。
+    def _transit_needed(self, index):
+        """当前底图上这段路是否真的被挡：被挡 → 绕行；畅通 → 直连。
+
+        判据优先级：显式采样点（TRANSIT_GATE）→ 直连走廊采样
+        （TRANSIT_CORRIDOR）。两者都没登记的路段保持原逻辑（照走中转）。
         """
         gate = TRANSIT_GATE.get(index)
-        if not gate:
+        corridor = TRANSIT_CORRIDOR.get(index)
+        if not gate and not corridor:
             return True
         if self.grid is None:
             rospy.logwarn('[Navi] 没有 /map，无法判断挡板是否在地图上，按原配置走中转')
             return True
-        hits = [p for p in gate if self._is_occupied(*p)]
-        if hits:
-            rospy.loginfo('[Navi] 地图上检测到中央挡板 %d/%d 个判据格，'
-                          'goals[%s] 保留中转绕行', len(hits), len(gate), index)
-            return True
-        rospy.logwarn('[Navi] 地图上 %d 个挡板判据格全空（当前底图无中央挡板），'
+
+        if gate:
+            hits = [p for p in gate if self._is_occupied(*p)]
+            if hits:
+                rospy.loginfo('[Navi] 地图上检测到中央挡板 %d/%d 个判据格，'
+                              'goals[%s] 保留中转绕行', len(hits), len(gate), index)
+                return True
+
+        if corridor:
+            blocked = self._corridor_blocked(corridor)
+            if blocked:
+                x, y = blocked[0]
+                rospy.loginfo('[Navi] 直连走廊被挡 %d 格（首个 (%.2f, %.2f)），'
+                              'goals[%s] 保留中转绕行',
+                              len(blocked), x, y, index)
+                return True
+
+        rospy.logwarn('[Navi] 判据格与直连走廊全空（当前底图无挡板），'
                       'goals[%s] 跳过 %d 个中转点、直连目标',
-                      len(gate), index, len(TRANSIT.get(index, [])))
+                      index, len(TRANSIT.get(index, [])))
         return False
 
     def _start_kick_point(self):
@@ -633,7 +680,7 @@ class NavigationDemo(object):
 
         rospy.loginfo('接收到启动信号，开始执行任务')
         rospy.loginfo('[任务] 中转绕行: %s',
-                      '按 /map 自动判断中央挡板' if self.enable_transit
+                      '按 /map 判据格+直连走廊自动判断' if self.enable_transit
                       else '已关闭(_enable_transit:=false)，全部直连')
         if self.grid is not None:
             arr, res, ox, oy = self.grid

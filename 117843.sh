@@ -108,7 +108,7 @@ if [ "$MODE" = "check" ]; then
   start_tab "navigation" "sleep 5; $SRC; roslaunch robot_slam navigation.launch $NAV_ARGS"
   start_tab "rviz"       "sleep 7; $SRC; roslaunch robot_slam view_nav.launch"
   start_tab "nav-log"    "sleep 9; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/nav_log_filter.py"
-  start_tab "selfcheck"  "sleep 12; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/check_localization.py; echo; python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py"
+  start_tab "selfcheck"  "sleep 12; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/check_localization.py; echo; python3 $WORKSPACE/src/robot_slam/scripts/check_map_alignment.py; echo; python3 $WORKSPACE/src/robot_slam/scripts/check_costmap_obstacle.py"
   echo "自检模式（不启动任务主控与语音，车不会动）："
   echo "  1) check_localization.py  确认 AMCL 在跑、/initialpose 能被接收、map->odom 未冲突"
   echo "  2) check_map_alignment.py 统计激光与地图墙线的贴合度"
@@ -116,6 +116,8 @@ if [ "$MODE" = "check" ]; then
   echo "  4) odom_check.py          手动走 1m/转 90°，比 /wheel_odom 与实测"
   echo "  5) goal_accuracy.py       量出实车位置，分解 到点=定位误差+控制误差"
   echo "  6) check_dwa_params.py    核对生效转向参数（静止纯旋转可采样判据）"
+  echo "  7) check_costmap_obstacle.py 核对挡板是否进局部代价地图、有无漏标扇区，"
+  echo "                               并算沿车头方向再前进多少就压到致命格"
   echo ""
   echo "在 RViz 用 2D Pose Estimate 设好位姿后，可单独复跑："
   echo "  $SRC"
@@ -136,7 +138,8 @@ start_tab "nav-log"   "sleep 10; $SRC; python3 $WORKSPACE/src/robot_slam/scripts
 start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/TTS.py"
 # 任务主控要等 /fruit_detection 与 /tts_service 起来
 # 附加参数可用 config/local.env 的 MISSION_ARGS 传，例如：
-#   export MISSION_ARGS="_enable_transit:=false"   关掉中转点绕行
+#   export MISSION_ARGS="_enable_transit:=false"   强制关掉中转点绕行（一般不需要，
+#                                                  程序已按底图判据格+直连走廊自动判断）
 #   export MISSION_ARGS="_goal_timeout:=55.0"      单段导航加时
 #   export MISSION_ARGS="_start_kick:=0"           关掉起步段
 MISSION_ARGS="${MISSION_ARGS:-}"

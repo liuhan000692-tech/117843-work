@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+'''
+激光-局部代价地图覆盖自检：回答"挡板到底进没进局部代价地图"。
+
+背景：
+  实测出现过"前方激光只剩 0.21 m，cmd_vel 仍给 0.10 m/s 前进"，随后规划失败、
+  原地旋转恢复。这种情况要么是挡板没被标记进局部代价地图（漏标），要么是
+  footprint 没包住真实车角（撞的是轮廓外的部分）。本脚本只订阅、不发布指令，
+  把两者分开量化。
+
+做法：
+  1. 把 /scan_filtered 的激光点按 TF 变换到局部代价地图的坐标系（odom），
+     统计它们落在 致命(>=99) / 内切(98) / 膨胀(1~97) / 自由(0) / 未知(-1) 的数量；
+  2. 按 5° 扇区对照"激光最近距离"与"代价地图该方向最近致命格距离"，
+     列出激光看到、代价地图却空缺的扇区（漏标）；
+  3. 用 footprint（含 footprint_padding）做沿车头方向的扫掠检查：
+     再前进 5/10/15/20 cm 会不会压到致命格，输出首次碰撞距离；
+  4. 给出结论与下一步排查方向。
+
+用法（车停在碰撞前姿态附近再跑）：
+  rosrun robot_slam check_costmap_obstacle.py
+  python3 check_costmap_obstacle.py --costmap-topic /move_base/local_costmap/costmap
+  python3 check_costmap_obstacle.py --tol 0.15 --bins 60
+
+判读：
+  * 激光点大多落在膨胀/致命格 -> 挡板已进局部代价地图，问题在 footprint 或速度/权重；
+  * 激光测到近距离但该扇区代价地图空缺 -> 挡板漏标：先查雷达扫描高度、遮挡、
+    scan_filtered 过滤参数，再看雷达 TF 与定位（配合 check_map_alignment.py）；
+  * 扫掠检查"前进 0.05 m 即碰撞" -> 当前姿态就该停/退，说明上位规划仍在直行。
+
+注意：不依赖 tf2_ros（Melodic 的 tf2_py 只有 Python 2 扩展），
+      改为自行订阅 /tf 与 /tf_static 组链，py2/py3 均可运行。
+'''
+import argparse
+import math
+import os
+import sys
+
+import numpy as np
+import rospy
+from geometry_msgs.msg import PolygonStamped
+from nav_msgs.msg import OccupancyGrid
+from sensor_msgs.msg import LaserScan
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from tf_lite import TfBuffer, yaw_of  # noqa: E402  (同目录下的极简 TF 工具)
+
+LETHAL = 99          # costmap_2d 的 LETHAL_OBSTACLE
+INSCRIBED = 98       # costmap_2d 的 INSCRIBED_INFLATED_OBSTACLE
+BLOCK_THRESHOLD = 65  # 扇区对照时把 >= 该值视为"这一格挡路"
+
+
+def extract_points(scan, max_range):
+    """返回车体系 (x, y) 激光点，只保留有效量程。"""
+    ranges = np.asarray(scan.ranges, dtype=float)
+    angles = scan.angle_min + np.arange(len(ranges)) * scan.angle_increment
+    low = max(scan.range_min, 0.03)
+    high = min(scan.range_max, max_range) if scan.range_max > 0 else max_range
+    valid = np.isfinite(ranges) & (ranges >= low) & (ranges <= high)
+    if not np.any(valid):
+        return np.zeros((0, 2)), np.zeros((0,))
+    pts = np.stack([ranges[valid] * np.cos(angles[valid]),
+                    ranges[valid] * np.sin(angles[valid])], axis=1)
+    return pts, ranges[valid]
+
+
+def transform_pts(mat, pts):
+    """把 Nx2 点用 4x4 变换到目标坐标系。"""
+    if len(pts) == 0:
+        return np.zeros((0, 2))
+    homo = np.hstack([pts, np.zeros((len(pts), 1)), np.ones((len(pts), 1))])
+    out = mat.dot(homo.T).T
+    return out[:, :2]
+
+
+def grid_array(grid):
+    data = np.asarray(grid.data, dtype=np.int8).reshape(
+        grid.info.height, grid.info.width)
+    return data
+
+
+def to_cell(grid, xy):
+    res = grid.info.resolution
+    ox = grid.info.origin.position.x
+    oy = grid.info.origin.position.y
+    cols = ((xy[:, 0] - ox) / res).astype(int)
+    rows = ((xy[:, 1] - oy) / res).astype(int)
+    return rows, cols
+
+
+def values_at(grid, xy):
+    """取点集处的代价值；地图外返回 None 掩码。"""
+    data = grid_array(grid)
+    rows, cols = to_cell(grid, xy)
+    inside = ((rows >= 0) & (rows < data.shape[0]) &
+              (cols >= 0) & (cols < data.shape[1]))
+    out = np.full(len(xy), -2, dtype=int)   # -2 = 地图外
+    out[inside] = data[rows[inside], cols[inside]]
+    return out, inside
+
+
+def classify(values):
+    return {
+        'lethal': int((values >= LETHAL).sum()),
+        'inscribed': int((values == INSCRIBED).sum()),
+        'inflated': int(((values > 0) & (values < INSCRIBED)).sum()),
+        'free': int((values == 0).sum()),
+        'unknown': int((values == -1).sum()),
+        'outside': int((values == -2).sum()),
+    }
+
+
+def sector_compare(scan, costmap, t_cost_laser, centre, bins=72, tol=0.10,
+                   max_range=1.5):
+    """按极角分箱，对照激光最近距离与代价地图该方向最近挡路格距离。
+
+    返回 (rows, gaps)：
+      rows: [(deg, laser_r, costmap_r, delta)]
+      gaps: [(deg, laser_r, costmap_r)]  激光测到、代价地图却空缺
+    """
+    pts, _ = extract_points(scan, 6.0)
+    if len(pts) == 0:
+        return [], []
+    pts_odom = transform_pts(t_cost_laser, pts)
+    data = grid_array(costmap)
+    res = costmap.info.resolution
+    ox = costmap.info.origin.position.x
+    oy = costmap.info.origin.position.y
+    rel = pts_odom - centre
+    rng = np.hypot(rel[:, 0], rel[:, 1])
+    ang = np.degrees(np.arctan2(rel[:, 1], rel[:, 0]))
+
+    edges = np.linspace(-180.0, 180.0, bins + 1)
+    rows = []
+    gaps = []
+    step = res * 0.5
+    for i in range(bins):
+        sel = (ang >= edges[i]) & (ang < edges[i + 1]) & (rng <= max_range)
+        if not np.any(sel):
+            continue
+        laser_r = float(rng[sel].min())
+        theta = math.radians((edges[i] + edges[i + 1]) / 2.0)
+        # 沿该方向找第一个挡路格
+        costmap_r = float('nan')
+        dist = res
+        while dist <= laser_r + 0.60:
+            x = centre[0] + dist * math.cos(theta)
+            y = centre[1] + dist * math.sin(theta)
+            col = int((x - ox) / res)
+            row = int((y - oy) / res)
+            if 0 <= row < data.shape[0] and 0 <= col < data.shape[1]:
+                if data[row, col] >= BLOCK_THRESHOLD:
+                    costmap_r = dist
+                    break
+            else:
+                break
+            dist += step
+        delta = (laser_r - costmap_r) if costmap_r == costmap_r else float('nan')
+        rows.append((0.5 * (edges[i] + edges[i + 1]), laser_r, costmap_r, delta))
+        if costmap_r != costmap_r or costmap_r > laser_r + tol:
+            gaps.append((0.5 * (edges[i] + edges[i + 1]), laser_r, costmap_r))
+    return rows, gaps
+
+
+def poly_mask(xs, ys, poly):
+    """奇偶射线法：返回 xs/ys 网格点是否落在 poly 内。向量化。"""
+    inside = np.zeros(xs.shape, dtype=bool)
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        cond = (y1 > ys) != (y2 > ys)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            xint = (x2 - x1) * (ys - y1) / (y2 - y1) + x1
+        inside ^= cond & (xs < xint)
+    return inside
+
+
+def sweep_check(costmap, footprint, t_cost_base, max_advance=0.20, step=0.05):
+    """沿车头方向平移 footprint，找第一次压到致命格的前进距离。
+
+    返回 (first_hit, clearance)：first_hit 为 None 表示 max_advance 内都安全；
+    clearance 为当前姿态下轮廓到最近致命格的近似距离（m）。
+    """
+    data = grid_array(costmap)
+    res = costmap.info.resolution
+    ox = costmap.info.origin.position.x
+    oy = costmap.info.origin.position.y
+    xs = ox + (np.arange(data.shape[1]) + 0.5) * res
+    ys = oy + (np.arange(data.shape[0]) + 0.5) * res
+    grid_x, grid_y = np.meshgrid(xs, ys)
+    # 内切(98) 表示车体中心已进入障碍的内切范围，按"压到"处理更保守
+    lethal = data >= INSCRIBED
+
+    yaw = yaw_of(t_cost_base)
+    base = t_cost_base[:2, 3]
+    first_hit = None
+    clearance = None
+    advance = 0.0
+    while advance <= max_advance + 1e-6:
+        dx = advance * math.cos(yaw)
+        dy = advance * math.sin(yaw)
+        poly = [(px + base[0] + dx, py + base[1] + dy) for px, py in footprint]
+        mask = poly_mask(grid_x, grid_y, poly)
+        hit = mask & lethal
+        if hit.any() and first_hit is None:
+            first_hit = advance
+        if advance == 0.0:
+            # 当前轮廓内的格到最近致命格的格距（近似余隙，按格中心计算）
+            idx = np.argwhere(mask)
+            if idx.size:
+                rows = idx[:, 0]
+                cols = idx[:, 1]
+                occ_rows, occ_cols = np.nonzero(lethal)
+                if occ_rows.size:
+                    d2 = ((rows[:, None] - occ_rows[None, :]) ** 2 +
+                          (cols[:, None] - occ_cols[None, :]) ** 2)
+                    clearance = float(np.sqrt(d2.min())) * res
+        advance += step
+    return first_hit, clearance
+
+
+def load_footprint(args):
+    """优先用 costmap 发布的已含 padding 的轮廓，其次读参数。"""
+    if args.footprint_topic:
+        try:
+            msg = rospy.wait_for_message(args.footprint_topic, PolygonStamped,
+                                         timeout=args.wait)
+            poly = [(p.x, p.y) for p in msg.polygon.points]
+            if len(poly) >= 3:
+                return poly, 'topic %s' % args.footprint_topic
+        except rospy.ROSException:
+            pass
+    for ns in ('/move_base/local_costmap', '/move_base/global_costmap'):
+        value = rospy.get_param(ns + '/footprint', None)
+        if not value:
+            continue
+        if isinstance(value[0], (int, float)):
+            # 扁平写法 [x0, y0, x1, y1, ...]
+            flat = [float(v) for v in value]
+            pts = list(zip(flat[0::2], flat[1::2]))
+        else:
+            pts = [(float(p[0]), float(p[1])) for p in value]
+        return pts, 'param %s/footprint' % ns
+    return None, '未找到（topic 与参数都缺）'
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description='激光-局部代价地图覆盖自检（只订阅，不发指令）')
+    parser.add_argument('--costmap-topic',
+                        default='/move_base/local_costmap/costmap')
+    parser.add_argument('--scan-topic', default='/scan_filtered')
+    parser.add_argument('--footprint-topic',
+                        default='/move_base/local_costmap/footprint')
+    parser.add_argument('--max-range', type=float, default=1.5,
+                        help='参与漏标判定的激光最大距离（m，默认 1.5）')
+    parser.add_argument('--bins', type=int, default=72, help='扇区数（默认 72 → 5°/扇区）')
+    parser.add_argument('--tol', type=float, default=0.10,
+                        help='激光与代价地图距离容差（m，默认 0.10）')
+    parser.add_argument('--advance', type=float, default=0.20,
+                        help='扫掠检查的最大前进距离（m，默认 0.20）')
+    parser.add_argument('--wait', type=float, default=10.0)
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    rospy.init_node('check_costmap_obstacle')
+
+    print('=' * 64)
+    print(' 激光-局部代价地图覆盖自检（车保持静止）')
+    print('=' * 64)
+
+    try:
+        costmap = rospy.wait_for_message(args.costmap_topic, OccupancyGrid,
+                                         timeout=args.wait)
+        scan = rospy.wait_for_message(args.scan_topic, LaserScan,
+                                      timeout=args.wait)
+    except rospy.ROSException as exc:
+        print('[失败] 等待话题超时: %s' % exc)
+        print('       先确认导航已启动（./117843.sh check），话题名是否正确：')
+        print('       %s / %s' % (args.costmap_topic, args.scan_topic))
+        return 1
+
+    tf_buffer = TfBuffer()
+    frame = costmap.header.frame_id or 'odom'
+    t_cost_laser = tf_buffer.lookup(frame, scan.header.frame_id, args.wait)
+    t_cost_base = tf_buffer.lookup(frame, 'base_link', args.wait)
+    if t_cost_laser is None or t_cost_base is None:
+        print('[失败] TF 链不完整，已收到的帧: %s'
+              % sorted(set(tf_buffer.edges.keys())))
+        print('       缺少 %s -> %s 或 -> base_link' % (frame, scan.header.frame_id))
+        return 1
+
+    res = costmap.info.resolution
+    ox = costmap.info.origin.position.x
+    oy = costmap.info.origin.position.y
+    w, h = costmap.info.width, costmap.info.height
+    print('TF: %s <- %s <- base_link'
+          % (frame, scan.header.frame_id))
+    print('激光: %s  局部代价地图: %s %dx%d @ %.3f m/cell, origin=[%.2f, %.2f]'
+          % (args.scan_topic, args.costmap_topic, w, h, res, ox, oy))
+    print('地图覆盖 x[%.2f, %.2f] y[%.2f, %.2f]（rolling，车体在窗中心附近）'
+          % (ox, ox + w * res, oy, oy + h * res))
+
+    # ---- 1. 激光点落格统计 ----
+    pts, raw = extract_points(scan, 6.0)
+    pts_odom = transform_pts(t_cost_laser, pts)
+    values, inside = values_at(costmap, pts_odom)
+    stats = classify(values)
+    print('\n-- 1. 激光点落格统计（%d 个有效点，最小量程 %.2f m）--'
+          % (len(pts), raw.min() if len(raw) else -1.0))
+    print('  致命(>=99): %d   内切(98): %d   膨胀(1~97): %d   '
+          '自由(0): %d   未知(-1): %d   窗外出界: %d'
+          % (stats['lethal'], stats['inscribed'], stats['inflated'],
+             stats['free'], stats['unknown'], stats['outside']))
+    marked = stats['lethal'] + stats['inscribed'] + stats['inflated']
+    if marked == 0:
+        print('  [警告] 没有任何激光点落进代价地图的障碍区：挡板没被标记，'
+              '先查 radar 高度/遮挡/scan_filtered 过滤')
+    else:
+        print('  有 %d 个激光点落进障碍区（致命/内切/膨胀）' % marked)
+
+    # ---- 2. 扇区对照 ----
+    rows, gaps = sector_compare(scan, costmap, t_cost_laser,
+                                t_cost_base[:2, 3], bins=args.bins,
+                                tol=args.tol, max_range=args.max_range)
+    print('\n-- 2. 扇区对照（激光最近 vs 代价地图该方向最近挡路格）--')
+    tight = [r for r in rows if r[1] <= args.max_range]
+    tight.sort(key=lambda item: item[1])
+    print('  最近 6 个扇区：')
+    for deg, laser_r, costmap_r, delta in tight[:6]:
+        costmap_txt = ('%.2f' % costmap_r) if costmap_r == costmap_r else '未命中'
+        delta_txt = ('%+.2f' % delta) if delta == delta else '  n/a'
+        print('    %+6.1f°  激光 %.2f m   代价地图 %s m   差值 %s'
+              % (deg, laser_r, costmap_txt, delta_txt))
+    if gaps:
+        print('  [警告] %d 个扇区激光测到近距离，代价地图对应方向却空缺（漏标）:'
+              % len(gaps))
+        gaps.sort(key=lambda item: item[1])
+        for deg, laser_r, costmap_r in gaps[:8]:
+            costmap_txt = ('%.2f' % costmap_r) if costmap_r == costmap_r else '未命中'
+            print('    %+6.1f°  激光 %.2f m   代价地图 %s m'
+                  % (deg, laser_r, costmap_txt))
+        print('       排查顺序: 雷达扫描高度/俯仰 → 挡板是否低于扫描平面 → '
+              'scan_filtered 过滤参数 → 雷达 TF 与定位（check_map_alignment.py）')
+    else:
+        print('  未发现漏标扇区：激光看到的近距障碍在代价地图里都有对应格子')
+
+    # ---- 3. footprint 与扫掠 ----
+    footprint, source = load_footprint(args)
+    print('\n-- 3. footprint（来源: %s）--' % source)
+    if not footprint:
+        print('  [跳过] 拿不到 footprint')
+    else:
+        area = 0.0
+        n = len(footprint)
+        for i in range(n):
+            x1, y1 = footprint[i]
+            x2, y2 = footprint[(i + 1) % n]
+            area += x1 * y2 - x2 * y1
+        xs = [p[0] for p in footprint]
+        ys = [p[1] for p in footprint]
+        print('  顶点: %s' % ', '.join('(%.3f, %.3f)' % p for p in footprint))
+        print('  外接框: 长 %.3f m × 宽 %.3f m   面积 %.4f m²'
+              % (max(xs) - min(xs), max(ys) - min(ys), abs(area) / 2.0))
+        padding = rospy.get_param('/move_base/local_costmap/footprint_padding',
+                                  None)
+        print('  footprint_padding: %s'
+              % ('%.3f m' % padding if isinstance(padding, float) else str(padding)))
+        first_hit, clearance = sweep_check(costmap, footprint, t_cost_base,
+                                           max_advance=args.advance)
+        if clearance is not None:
+            print('  当前轮廓到最近致命/内切格: %.3f m' % clearance)
+        if first_hit is None:
+            print('  沿车头方向前进 %.2f m 内不会压到致命/内切格' % args.advance)
+        else:
+            print('  [警告] 沿车头方向再前进 %.2f m 就会压到致命/内切格'
+                  ' —— 此刻任何前进指令都不安全，应先停/退' % first_hit)
+
+    # ---- 4. 结论 ----
+    print('\n-- 4. 结论 --')
+    if marked == 0:
+        print('  * 挡板没进局部代价地图：优先查雷达高度/遮挡/过滤与 TF，'
+              '而不是继续调 DWA 参数')
+    elif gaps:
+        print('  * 挡板已部分进图（%d 点命中），但仍有 %d 个扇区漏标：'
+              '撞点可能正好落在漏掉的那一截' % (marked, len(gaps)))
+    else:
+        print('  * 挡板完整进了局部代价地图；若仍撞，问题在 footprint 覆盖车角、'
+              '速度或障碍代价权重（occdist_scale）')
+    print('  * 本脚本只读数据；改完 footprint 请重启 navigation.launch 再看一次')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except rospy.ROSInterruptException:
+        pass
