@@ -20,9 +20,14 @@ recovery_behavior_enabled: true
 
 # 原地旋转恢复（rotate_recovery）是否允许伴随清障旋转。
 # 本场地围栏窄，"离开检测点转不出去"时最容易触发它：
-#   * 保持 true：move_base 会原地转一圈并清掉局部代价地图里的动态障碍；
-#   * 需要做对照测试（确认是恢复动作还是 DWA 本身转向失败）时临时改 false，
-#     它只停用这一项恢复，不会替车生成可走的路径。
+#   * true ：move_base 会原地转一圈并清掉局部代价地图里的动态障碍；
+#   * false：只停用这一项恢复，不会替车生成可走的路径。
+#
+# 当前值 false —— 仅用于 goals[11] 单段复测：
+#   现场出现过"贴挡板后规划失败、停车、1.0 rad/s 原地旋转"，日志无法区分
+#   是前进时擦到挡板，还是恢复旋转时车角扫到它。关掉整圈旋转后，卡住就停在
+#   原地，能直接量出停点与挡板端头的净空（配合 check_costmap_obstacle.py）。
+# 恢复整套巡检前必须改回 true，否则卡死后没有任何脱困动作。
 # 判据看 /move_base/recovery_status（nav-log 标签页会直接打印 rotate_recovery）。
-clearing_rotation_allowed: true
+clearing_rotation_allowed: false
 

@@ -1,14 +1,17 @@
 DWAPlannerROS:
 
 # Robot Configuration Parameters
-  # 低速对照第一档：0.25 -> 0.15 m/s（与 max_vel_trans 同步下调）。
-  # 依据：42 号点单段耗时 27.1s 且途中出现 ~30cm 定位跳变，车轮疑似打滑；
-  # 先用低速把"打滑/过冲"与"定位误差"分开，再决定要不要继续调
-  # max_vel_theta(2.0 -> 0.8) 与 xy_goal_tolerance(0.15 -> 0.08~0.10)。
+  # 低速对照第二档：0.15 -> 0.10 m/s（与 max_vel_trans 同步下调）。
+  # 依据：goals[11] 段现场记录"前方激光 0.21 m 时仍下发 0.10 m/s 前进"，
+  # 随后规划失败、停车、1.0 rad/s 原地旋转恢复。降速到 0.10 后，同样的
+  # 0.1 s 控制周期内位移只有 1 cm，配合 footprint_padding 3 cm 才有余量
+  # 在撞到前停下；同时把 max_vel_theta 2.0 -> 0.8，减小转弯时的角速度甩尾。
+  # 注意：这仍是"撞前减速"，不能替代"挡板进静态地图"（见 LZR_run.py 的
+  # TRANSIT_CORRIDOR 注释与 map_region_tool.py --mark）。
   # 改这里后必须重启 navigation.launch 才生效，并先用
   #   rosparam get /move_base/DWAPlannerROS/max_vel_x
   # 核对实车生效值（车上日志可能带了仓库版没有的诊断改动）。
-  max_vel_x: 0.15
+  max_vel_x: 0.10
   # 允许低速倒车：窄处/贴障时多一个脱困选择（只前进 + 只能原地转时，
   # 一旦车头方向被挡就只剩 rotate_recovery）。
   # 底盘能接收负 linear.x；务必先做可撤销对照：
@@ -24,12 +27,14 @@ DWAPlannerROS:
   max_vel_y: 0.0
   min_vel_y: 0.0
 
-  # 平移速度窗口（与 max_vel_x 同步 0.25 -> 0.15，否则窗口上限不生效）
-  max_vel_trans: 0.15
+  # 平移速度窗口（与 max_vel_x 同步 0.15 -> 0.10，否则窗口上限不生效）
+  max_vel_trans: 0.10
   # 原 0.2 太高：终点前无法低速微调，也过滤掉慢速直行样本
   min_vel_trans: 0.05
 
-  max_vel_theta: 2.0
+  # 2.0 -> 0.8：贴挡板转弯时角速度越大，车角扫过的半径越大。
+  # 保持 > min_vel_theta(0.2)，静止起步仍能采样到合法角速度。
+  max_vel_theta: 0.8
   # 关键：原地慢转下限必须 <= acc_lim_theta / controller_frequency = 3.0 / 10 = 0.3 rad/s，
   # 否则从静止起步的首周期采样不到任何合法角速度，表现为"有空间却不动/反复前后"
   min_vel_theta: 0.2
@@ -60,7 +65,7 @@ DWAPlannerROS:
   occdist_scale: 0.03
   forward_point_distance: 0.325
   stop_time_buffer: 0.2
-  # 注意：max_vel_x=0.15 时速度到不了 scaling_speed(0.25)，速度缩放在低速段
+  # 注意：max_vel_x=0.10 时速度到不了 scaling_speed(0.25)，速度缩放在低速段
   # 基本不生效。降速对照期间先不动它，等确认停准后再整体复核。
   scaling_speed: 0.25
   max_scaling_factor: 0.2
