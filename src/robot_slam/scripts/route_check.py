@@ -15,6 +15,8 @@
   python3 route_check.py --from 10 --to 11 --map src/robot_slam/maps/my_map.yaml
   # 直接给坐标
   python3 route_check.py --pos 0.27,1.75 --pos 1.95,3.10
+  # 只查某一点的余隙（起点能否原地转向）
+  python3 route_check.py --at 0.03,0.03
 
 参数说明：
   --radius        车体外接半径，默认 0.234（= hypot(0.18,0.15)）。中心点离障碍
@@ -74,6 +76,7 @@ class Grid(object):
     def __init__(self, img, res, origin, radius, inflation, allow_unknown):
         self.img = img
         self.res = res
+        self.radius = radius
         self.ox, self.oy = origin[0], origin[1]
         self.h, self.w = img.shape
         occ = img <= 100
@@ -87,9 +90,9 @@ class Grid(object):
         self.narrow = clearance < inflation
 
     def cell(self, x, y):
-        """世界坐标 -> (row, col)，地图外返回 None。"""
-        c = int(round((x - self.ox) / self.res))
-        r = self.h - 1 - int(round((y - self.oy) / self.res))
+        """世界坐标 -> (row, col)，地图外返回 None（取点所在栅格，用 floor）。"""
+        c = int(math.floor((x - self.ox) / self.res))
+        r = self.h - 1 - int(math.floor((y - self.oy) / self.res))
         if 0 <= r < self.h and 0 <= c < self.w:
             return r, c
         return None
@@ -102,6 +105,20 @@ class Grid(object):
         if rc is None:
             return -1.0
         return float(self.clearance[rc])
+
+    def nearest(self, x, y):
+        """返回 (余隙, 最近占用格的世界坐标)；地图外返回 None。"""
+        from scipy import ndimage as ndi
+        if not hasattr(self, '_idx'):
+            occ = self.img <= 100
+            self._dist, self._idx = ndi.distance_transform_edt(
+                ~occ, return_indices=True)
+        rc = self.cell(x, y)
+        if rc is None:
+            return None
+        r, c = rc
+        orow, ocol = int(self._idx[0][r, c]), int(self._idx[1][r, c])
+        return float(self.clearance[r, c]), self.world(orow, ocol)
 
     def passable_at(self, x, y):
         rc = self.cell(x, y)
@@ -166,7 +183,7 @@ def plan(grid, a, b):
                 prev[(nr, nc)] = (r, c)
                 heapq.heappush(heap, (nxt, (nr, nc)))
     if cost[goal] == inf:
-        return None, '静态地图内不连通（按半径 %.3fm 判定）' % 0.0
+        return None, '静态地图内不连通（按半径 %.3fm 判定）' % grid.radius
     path = [goal]
     while path[-1] != start:
         path.append(prev[path[-1]])
@@ -203,11 +220,36 @@ def main():
     parser.add_argument('--to', dest='dst', type=int, help='终点 GOALS 下标')
     parser.add_argument('--pos', action='append', default=[],
                         help='直接给坐标 x,y（给两次即起点与终点）')
+    parser.add_argument('--at', help='只查单点余隙 x,y（如起点 0.03,0.03）')
     parser.add_argument('--radius', type=float, default=0.234)
     parser.add_argument('--inflation', type=float, default=0.28)
     parser.add_argument('--allow-unknown', action='store_true')
     parser.add_argument('--emit', action='store_true')
     args = parser.parse_args()
+
+    if args.at:
+        x, y = [float(v) for v in args.at.split(',')]
+        img, res, origin, image = load_map(args.map)
+        grid = Grid(img, res, origin, args.radius, args.inflation,
+                    args.allow_unknown)
+        print('地图: %s' % image)
+        nearest = grid.nearest(x, y)
+        if nearest is None:
+            print('[失败] (%.2f, %.2f) 不在地图范围内' % (x, y))
+            return 1
+        cl, np_xy = nearest
+        print('点位 (%.3f, %.3f)  余隙 %.3fm  最近占用格 (%.3f, %.3f)'
+              % (x, y, cl, np_xy[0], np_xy[1]))
+        if cl < 0.15:
+            print('  判定：已进入内切半径(0.15m)，足迹压障碍，必须先挪车')
+        elif cl < args.radius:
+            print('  判定：小于外接半径 %.3fm，原地转向放不下，'
+                  '只能先沿车头方向直行一小段' % args.radius)
+        elif cl < args.inflation:
+            print('  判定：够转向，但在膨胀区(%.2fm)内，起步会被判高代价' % args.inflation)
+        else:
+            print('  判定：余隙充足，可原地转向')
+        return 0
 
     if args.pos:
         if len(args.pos) != 2:

@@ -198,8 +198,68 @@ def report_tf(args, tf_buffer, conflict):
     return mat
 
 
+def clearance_at(grid, x, y, window=0.45):
+    """到最近占用格的欧氏距离。返回 (距离, 障碍x, 障碍y)；窗口内无障碍时
+    后两项为 None。只用 /map 的静态占用格(>=50)，不含未知区。
+    """
+    arr = np.array(grid.data, dtype=np.int8).reshape(
+        grid.info.height, grid.info.width)
+    res = grid.info.resolution
+    ox, oy = grid.info.origin.position.x, grid.info.origin.position.y
+    col = int((x - ox) / res)
+    row = int((y - oy) / res)
+    if not (0 <= row < arr.shape[0] and 0 <= col < arr.shape[1]):
+        return None
+    win = max(1, int(window / res))
+    r0, r1 = max(0, row - win), min(arr.shape[0], row + win + 1)
+    c0, c1 = max(0, col - win), min(arr.shape[1], col + win + 1)
+    occ = np.nonzero(arr[r0:r1, c0:c1] >= 50)
+    if occ[0].size == 0:
+        return float(window), None, None
+    dist = np.hypot(occ[0] + r0 - row, occ[1] + c0 - col) * res
+    k = int(dist.argmin())
+    return (float(dist[k]),
+            float(ox + (occ[1][k] + c0) * res),
+            float(oy + (occ[0][k] + r0) * res))
+
+
+def report_clearance(grid, x, y, yaw_deg):
+    """起点余隙：小于外接半径就转不动身，只能先直行一小段。"""
+    res = clearance_at(grid, x, y)
+    if res is None:
+        fail('位姿 (%.2f, %.2f) 不在地图内，无法评估余隙' % (x, y))
+        return None
+    dist, obx, oby = res
+    if obx is None:
+        ok('当前位置 0.45m 内没有占用格，原地转向空间充足')
+        return dist
+    rel = (math.degrees(math.atan2(oby - y, obx - x)) - yaw_deg + 180.0) % 360.0 - 180.0
+    if abs(rel) <= 45:
+        side = '车头前方'
+    elif abs(rel) >= 135:
+        side = '车尾后方'
+    elif rel > 0:
+        side = '左前方' if rel < 90 else '左后方'
+    else:
+        side = '右前方' if rel > -90 else '右后方'
+    print('  最近占用格: (%.2f, %.2f)，距离 %.3fm，位于%s（相对车头 %+.0f°）'
+          % (obx, oby, dist, side, rel))
+    if dist < 0.15:
+        fail('余隙 %.3fm < 内切半径 0.15m：足迹已压障碍，必须先挪车' % dist)
+    elif dist < 0.234:
+        warn('余隙 %.3fm < 外接半径 0.234m：原地转不出去，DWA 起步只能直行，'
+             '容易落到 rotate_recovery（LZR_run.py 会自动先直行 0.35~0.80m）'
+             % dist)
+    elif dist < 0.28:
+        warn('余隙 %.3fm 落在膨胀区(0.28m)内：能转但起步代价偏高，观察是否犹豫'
+             % dist)
+    else:
+        ok('余隙 %.3fm：原地转向空间充足' % dist)
+    return dist
+
+
 def report_map(args, mat):
-    section('4. 地图与位姿一致性')
+    section('4. 地图、位姿与起点余隙')
     try:
         grid = rospy.wait_for_message(args.map_topic, OccupancyGrid, timeout=args.wait)
     except rospy.ROSException:
@@ -219,6 +279,7 @@ def report_map(args, mat):
         px, py = mat[0, 3], mat[1, 3]
         if xmin <= px <= xmax and ymin <= py <= ymax:
             ok('当前位姿在地图范围内')
+            report_clearance(grid, px, py, math.degrees(yaw_of(mat)))
         else:
             fail('当前位姿 (%.2f, %.2f) 落在地图范围外，加载的地图很可能不是当前场地'
                  % (px, py))

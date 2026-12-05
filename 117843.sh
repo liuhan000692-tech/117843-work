@@ -132,6 +132,10 @@ start_tab "navigation" "sleep 9; $SRC; roslaunch robot_slam navigation.launch $N
 start_tab "nav-log"   "sleep 10; $SRC; python3 $WORKSPACE/src/robot_slam/scripts/nav_log_filter.py"
 start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/TTS.py"
 # 任务主控要等 /fruit_detection 与 /tts_service 起来
-# 若某段路"能持续沿有效路径前进但 35s 不够"，在此行末尾加 _goal_timeout:=55.0
-start_tab "mission"   "sleep 12; $SRC; python3 $WORKSPACE/LZR_run.py"
+# 附加参数可用 config/local.env 的 MISSION_ARGS 传，例如：
+#   export MISSION_ARGS="_enable_transit:=false"   关掉中转点绕行
+#   export MISSION_ARGS="_goal_timeout:=55.0"      单段导航加时
+#   export MISSION_ARGS="_start_kick:=0"           关掉起步段
+MISSION_ARGS="${MISSION_ARGS:-}"
+start_tab "mission"   "sleep 12; $SRC; python3 $WORKSPACE/LZR_run.py $MISSION_ARGS"
 start_tab "wakeup"    "sleep 13; $SRC; cd $WORKSPACE/src/robot_slam/scripts && python3 start.py"

@@ -16,14 +16,18 @@ Author:Zachary
   * 每次启动重置 clue / task_numbers，重复触发不会沿用上次线索。
   * 需要绕行的路段走 TRANSIT 表的中转点（goto_via），每段单独计时；
     中转点失败只回落到直连目标点，不会因此跳过后续检测点。
+  * 任务开始前读 /amcl_pose 与 /map 计算起点余隙：小于车体外接半径(默认
+    0.234m) 时原地转不出去，先沿车头方向直行 0.35~0.80m 再转向（起步段）。
   * 视觉服务返回 success=False（采集失败/云端失败）时按"无线索"处理并记录原因。
 '''
 import actionlib
+import numpy as np
 import rospy
 from actionlib_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
-from math import cos, pi, sin
+from math import atan2, cos, degrees, pi, sin
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
+from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
@@ -109,6 +113,18 @@ class NavigationDemo(object):
         self.enable_transit = rospy.get_param('~enable_transit', True)
         # 每个中转点单独计时，短段不需要 35s
         self.transit_timeout = rospy.get_param('~transit_timeout', 25.0)
+
+        # 起步段：起点余隙不足时先沿车头直行一小段（0 表示关闭）
+        self.start_kick = rospy.get_param('~start_kick', 0.60)
+        self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.234)
+        self.start_waypoint = rospy.get_param('~start_waypoint', '')
+
+        # 起点位姿与静态地图：判断"能不能原地转向"，并自动生成起步点
+        self.pose = None
+        self.grid = None
+        rospy.Subscriber('/amcl_pose', PoseWithCovarianceStamped,
+                         self._pose_cb, queue_size=1)
+        rospy.Subscriber('/map', OccupancyGrid, self._map_cb, queue_size=1)
 
         self.move_base = actionlib.SimpleActionClient('move_base', MoveBaseAction)
         if not self.move_base.wait_for_server(rospy.Duration(60)):
@@ -207,6 +223,109 @@ class NavigationDemo(object):
         pose.pose.pose.orientation.w = q[3]
         self.set_pose_pub.publish(pose)
         return True
+
+    # ------------------- 起点余隙与起步段 -------------------
+    def _pose_cb(self, msg):
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        # 仅绕 z 轴的旋转，yaw = 2*atan2(qz, qw)
+        self.pose = (p.x, p.y, 2.0 * atan2(q.z, q.w))
+
+    def _map_cb(self, msg):
+        info = msg.info
+        self.grid = (np.array(msg.data, dtype=np.int8).reshape(
+            info.height, info.width), info.resolution,
+            info.origin.position.x, info.origin.position.y)
+
+    def clearance(self, x, y, window=0.45):
+        """到最近占用格的欧氏距离(米)；地图未就绪返回 None。
+
+        点落在未知区(-1，房间外还没建图的区域)直接返回 0.0，避免把车引出去；
+        窗口内没有占用格时返回 window（下界，足够判定"有余量"）。
+        """
+        if self.grid is None:
+            return None
+        arr, res, ox, oy = self.grid
+        col = int((x - ox) / res)
+        row = int((y - oy) / res)
+        if not (0 <= row < arr.shape[0] and 0 <= col < arr.shape[1]):
+            return None
+        if arr[row, col] < 0:
+            return 0.0
+        win = max(1, int(window / res))
+        r0, r1 = max(0, row - win), min(arr.shape[0], row + win + 1)
+        c0, c1 = max(0, col - win), min(arr.shape[1], col + win + 1)
+        occ = np.nonzero(arr[r0:r1, c0:c1] >= 50)
+        if occ[0].size == 0:
+            return float(window)
+        dist = np.hypot(occ[0] + r0 - row, occ[1] + c0 - col) * res
+        return float(dist.min())
+
+    def _start_kick_point(self):
+        """沿车头方向找一个 0.35~0.80m 的空旷点，先直行一小步。
+
+        起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.234m），
+        move_base 无法在原地转向：全局路径一开始就要拐弯，DWA 出不了可行轨迹，
+        只能落到 rotate_recovery 整圈转。先给一个与车头同向的短目标，车不用
+        转就能先离开停车位。
+        """
+        if self.start_waypoint:
+            values = [float(v) for v in
+                      self.start_waypoint.replace(',', ' ').split()]
+            if len(values) == 3:
+                return values
+            rospy.logwarn('~start_waypoint 应为 "x,y,yaw"，已忽略: %s',
+                          self.start_waypoint)
+            return None
+
+        if self.start_kick <= 0:
+            return None
+
+        deadline = rospy.get_time() + 3.0
+        while self.pose is None and rospy.get_time() < deadline:
+            rospy.sleep(0.1)
+        if self.pose is None:
+            rospy.logwarn('[起步] 3s 内没收到 /amcl_pose，跳过起步段')
+            return None
+
+        x, y, yaw = self.pose
+        cl = self.clearance(x, y)
+        if cl is None:
+            rospy.logwarn('[起步] 没有 /map，无法判断余隙，跳过起步段')
+            return None
+        if cl >= self.min_turn_clearance:
+            rospy.loginfo('[起步] 起点 (%.2f, %.2f) 余隙 %.2fm >= %.2fm，'
+                          '可以原地转向，不插起步点',
+                          x, y, cl, self.min_turn_clearance)
+            return None
+
+        candidates = [d for d in (0.80, 0.65, 0.50, 0.35)
+                      if d <= self.start_kick + 0.2]
+        for dist in candidates:
+            px = x + dist * cos(yaw)
+            py = y + dist * sin(yaw)
+            cl_new = self.clearance(px, py)
+            if cl_new is not None and cl_new >= self.min_turn_clearance:
+                rospy.logwarn('[起步] 起点余隙 %.2fm 不足（< %.2fm），先沿车头 '
+                              '%.2fm 走到 (%.2f, %.2f)，余隙 %.2fm，再转向',
+                              cl, self.min_turn_clearance, dist, px, py, cl_new)
+                return [px, py, degrees(yaw)]
+        rospy.logwarn('[起步] 车头 %.2f~%.2fm 内没有余隙 >= %.2fm 的位置；'
+                      '请人工挪车或重新定位后再启动任务',
+                      min(candidates), max(candidates), self.min_turn_clearance)
+        return None
+
+    def _run_start_kick(self):
+        """任务开始前的起步段；失败不影响后续流程。"""
+        kick = self._start_kick_point()
+        if kick is None:
+            return False
+        rospy.loginfo('[起步] 起步点: %s', kick)
+        if self.goto(kick, timeout=self.transit_timeout):
+            rospy.loginfo('[起步] 已离开停车位，继续前往第一个检测点')
+            return True
+        rospy.logwarn('[起步] 起步点未到达，仍尝试直接前往检测点')
+        return False
 
     # ------------------- 导航回调 -------------------
     def _done_cb(self, status, result):
@@ -346,6 +465,9 @@ class NavigationDemo(object):
         rospy.loginfo('接收到启动信号，开始执行任务')
         self.tts_client('比赛开始')
         rospy.sleep(0.5)
+
+        # 起点余隙不足时先直行一小段，避免"一发目标就整圈转"
+        self._run_start_kick()
 
         ok_points = 0
         for i, p in enumerate(POINTS):
