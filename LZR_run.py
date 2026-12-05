@@ -16,11 +16,15 @@ Author:Zachary
   * 每次启动重置 clue / task_numbers，重复触发不会沿用上次线索。
   * 需要绕行的路段走 TRANSIT 表的中转点（goto_via），每段单独计时；出口段
     失败就取消目标、停车、记录位姿偏差并放弃该目标，不再改发远端目标。
-  * 中转点只对"底图上确实被挡"的路段生效（TRANSIT_GATE 判据格 +
-    TRANSIT_CORRIDOR 直连走廊体素遍历，含 ±0.18m 带宽、未知格/出图保守判挡）：
-    底图把挡板擦掉后会自动直连；反过来，
-    现场还有挡板就必须加载补写过挡板的底图（my_map2_with_barriers.yaml），
-    否则静态地图看不见它，只能等局部代价地图事后避让，撞点必然慢半拍。
+  * goto_via() 判路优先用"实车全局代价地图"：调用
+    /move_base/GlobalPlanner/make_plan 试规划，plan.poses 为空即在发目标前
+    判死（不再白等 move_base 15s 报 Failed to find a valid plan）。
+    直连可解就跳过中转；直连无解再逐段验证中转链，只走可通的前缀。
+    静态 /map 判据（TRANSIT_GATE / TRANSIT_CORRIDOR）只在 make_plan 服务
+    不可用时作为回退——它看不见临时挡板，正是上轮误判"畅通"的根源。
+  * GOALS 里格网点（GRID_CELLS）写的是赛场理想坐标，现场用
+    _grid_origin/_grid_heading 做平移+旋转标定；检测点还可用
+    _detect_backoff 沿观察方向整体后退，避免被挡板压住或拍不全线索牌。
   * 任务开始前读 /amcl_pose 与 /map 计算起点余隙：小于车体外接半径(默认
     0.255m) 时原地转不出去，先沿车头方向直行 0.35~0.80m 再转向（起步段）。
   * 视觉服务返回 success=False（采集失败/云端失败）时按"无线索"处理并记录原因。
@@ -31,10 +35,11 @@ import os
 import rospy
 import sys
 from actionlib_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
-from math import atan2, cos, degrees, floor, hypot, pi, sin
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+from math import atan2, cos, degrees, floor, hypot, pi, radians, sin
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import OccupancyGrid
+from nav_msgs.srv import GetPlan
 from std_msgs.msg import String
 
 # 到点核对要用 map->base_link 的实时值与新鲜度，复用仓库里的 tf_lite
@@ -95,6 +100,15 @@ GOALS = [
     [2.88, 1.67, 130.0],    # 16 备用点（旧格网，检测点改格心后暂未同步）
     [1.5, 3.03, 225.0],     # 17 备用点（旧格网，检测点改格心后暂未同步）
 ]
+
+# 哪些 GOALS 条目是按"格号"定义的（会参与 _apply_grid_calibration 换算）：
+#   0..8   -> 任务格 31/32/33/40/41/42/49/50/51
+#   10..13 -> 检测点格 14/44/68/38
+# 中转点、终点、备用点是现场通道/墙边的实测 map 坐标，不参与换算。
+GRID_CELLS = {
+    0: 31, 1: 32, 2: 33, 3: 40, 4: 41, 5: 42, 6: 49, 7: 50, 8: 51,
+    10: 14, 11: 44, 12: 68, 13: 38,
+}
 
 # ==================== 中转点（分段绕行） ====================
 # 用途：把"大角度起步 + 长距离绕行"拆成几段短距离直行，避免 DWA 在窄处
@@ -212,6 +226,20 @@ class NavigationDemo(object):
         self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.255)
         self.start_waypoint = rospy.get_param('~start_waypoint', '')
 
+        # 格网标定：GOALS 里的任务点/检测点写的是"以 1 号格中心为 (0,0)、
+        # 1->10 为 +X、1->2 为 +Y"的赛场理想坐标。场地在 ROS map 里的实际
+        # 位置/朝向要用现场量出的两个量确定，量到后直接命令行覆盖，不必改代码：
+        #   _grid_origin:="0.42,1.58"   # 1 号格中心在 map 里的 (x, y)
+        #   _grid_heading:=180           # 1->10 方向在 map 里的朝向(度)
+        # 不填则按理想坐标直接用（= 假定 map 与赛场格网重合）。
+        self.grid_origin = rospy.get_param('~grid_origin', '')
+        self.grid_heading = float(rospy.get_param('~grid_heading', 0.0))
+
+        # 检测点后退：检测点取格心距墙约 0.4m，若相机视野不够或该点被挡板
+        # 压住，可沿"相机观察方向的反方向"整体后退这一段距离（默认 0 不改动）：
+        #   _detect_backoff:=0.30
+        self.detect_backoff = float(rospy.get_param('~detect_backoff', 0.0))
+
         # 起点位姿与静态地图：判断"能不能原地转向"，并自动生成起步点
         self.pose = None          # 最近一次 /amcl_pose: (x, y, yaw_rad)
         self.pose_time = None     # 收到该位姿的本机时刻
@@ -226,9 +254,29 @@ class NavigationDemo(object):
                          self._pose_cb, queue_size=1)
         rospy.Subscriber('/map', OccupancyGrid, self._map_cb, queue_size=1)
 
+        # 实车全局代价地图：判"能不能到"只能用这张图。静态 /map 里没有临时挡板，
+        # 拿它判直连会得出"畅通"，然后 move_base 在约 15s 后报
+        # Failed to find a valid plan（本轮 goals[11]/[13]/40/终点 都是这个）。
+        self.gcost = None
+        rospy.Subscriber('/move_base/global_costmap/costmap', OccupancyGrid,
+                         self._gcost_cb, queue_size=1)
+
         self.move_base = actionlib.SimpleActionClient('move_base', MoveBaseAction)
         if not self.move_base.wait_for_server(rospy.Duration(60)):
             rospy.logerr('move_base 在 60s 内未就绪，导航功能不可用')
+
+        # 全局规划器的试规划服务：请求一次就用"当前全局代价地图"算一条路，
+        # plan.poses 为空说明这张图上无解，可以在发目标前就判掉，
+        # 不必等 move_base 自己失败（15s）或多等 _goal_timeout（加时也无效）。
+        self.plan_client = None
+        try:
+            rospy.wait_for_service('/move_base/GlobalPlanner/make_plan', timeout=5.0)
+            self.plan_client = rospy.ServiceProxy(
+                '/move_base/GlobalPlanner/make_plan', GetPlan)
+            rospy.loginfo('全局规划服务 /move_base/GlobalPlanner/make_plan 已连接')
+        except rospy.ROSException:
+            rospy.logwarn('全局规划服务 5s 内不可用：goto_via 回退到静态 /map 判据，'
+                          '此时代价地图里的临时挡板仍然看不见')
 
         rospy.loginfo('等待视觉检测服务 /fruit_detection 可用...')
         rospy.wait_for_service('/fruit_detection', timeout=20)
@@ -240,10 +288,74 @@ class NavigationDemo(object):
         self.tts_service = rospy.ServiceProxy('tts_service', StringService)
         rospy.loginfo('TTS 服务连接成功')
 
+        # 按现场标定把 GOALS 从"赛场理想坐标"换算到 ROS map 坐标
+        self._apply_grid_calibration()
+        self._apply_detect_backoff()
+
         # 任务状态
         self.task_numbers = []
         self.clue = 1
         self._running = False
+
+    # ------------------- 格网标定 -------------------
+    def _apply_grid_calibration(self):
+        """把 GOALS 里按格号写的点从赛场理想坐标换算到 map 坐标。
+
+        映射：x_map = ox + X*cosθ - Y*sinθ
+              y_map = oy + X*sinθ + Y*cosθ
+              yaw_map = yaw_grid + θ
+        其中 (ox, oy) 是 1 号格中心在 map 里的位置，θ 是"1->10"方向在 map
+        里的朝向。θ 与平移都不填时不做换算（等价于 map 与格网重合）。
+
+        只换算 GRID_CELLS 里登记的格网格点（9 个任务点 + 4 个检测点）；
+        中转点、终点、备用点是现场通道/墙边的实测 map 坐标，不参与换算。
+        """
+        if not self.grid_origin:
+            rospy.loginfo('[Grid] 未提供 _grid_origin/_grid_heading，GOALS 按理想坐标'
+                          '（1 号格中心=(0,0)、1->10 为 +X）直接使用；'
+                          '若实车 map 与赛场格网有平移/旋转，先用 '
+                          'goal_accuracy.py 量出 1 号格中心与 1->10 方向再传参')
+            return
+
+        try:
+            ox, oy = [float(v) for v in self.grid_origin.split(',')]
+        except ValueError:
+            rospy.logerr('[Grid] _grid_origin 格式应为 "x,y"，收到 %r；'
+                         '本次不换算，按理想坐标执行', self.grid_origin)
+            return
+
+        theta = radians(self.grid_heading)
+        c, s = cos(theta), sin(theta)
+        for index, cell in GRID_CELLS.items():
+            x, y, yaw = GOALS[index][:3]
+            GOALS[index][0] = ox + x * c - y * s
+            GOALS[index][1] = oy + x * s + y * c
+            GOALS[index][2] = (yaw + self.grid_heading + 180.0) % 360.0 - 180.0
+        rospy.loginfo('[Grid] 已按 1 号格中心 (%.2f, %.2f)、1->10 朝向 %.0f° 换算 %d 个'
+                      '格网点；任务点 31 -> (%.2f, %.2f)，检测点 1(格14) -> (%.2f, %.2f)',
+                      ox, oy, self.grid_heading, len(GRID_CELLS),
+                      GOALS[0][0], GOALS[0][1], GOALS[10][0], GOALS[10][1])
+        if TRANSIT:
+            rospy.logwarn('[Grid] TRANSIT 里的中转点是上一轮布局的实测 map 坐标，'
+                          '不参与本次换算；格网平移/旋转后必须先复核这些入口，'
+                          '否则中转链会指向错误位置')
+
+    def _apply_detect_backoff(self):
+        """检测点沿"相机观察方向的反方向"整体后退 detect_backoff 米。
+
+        适合两种情况：终点格被临时挡板压住（全局代价地图上 cost >= 50），
+        或退到 0.4m 外相机拍不全 20cm 高线索牌。yaw 不变，车仍正对同一面墙。
+        """
+        if self.detect_backoff <= 0.0:
+            return
+        for idx in POINTS:
+            yaw = radians(GOALS[idx][2])
+            GOALS[idx][0] -= self.detect_backoff * cos(yaw)
+            GOALS[idx][1] -= self.detect_backoff * sin(yaw)
+            rospy.loginfo('[Navi] 检测点 goals[%s] 沿观察方向后退 %.2fm → '
+                          '(%.2f, %.2f, %.0f°)',
+                          idx, self.detect_backoff,
+                          GOALS[idx][0], GOALS[idx][1], GOALS[idx][2])
 
     # ------------------- TTS 播报 -------------------
     def tts_client(self, text):
@@ -362,6 +474,115 @@ class NavigationDemo(object):
             return float(window)
         dist = np.hypot(occ[0] + r0 - row, occ[1] + c0 - col) * res
         return float(dist.min())
+
+    # ------------------- 全局代价地图试规划 -------------------
+    def _gcost_cb(self, msg):
+        info = msg.info
+        self.gcost = (np.array(msg.data, dtype=np.int16).reshape(
+            info.height, info.width), info.resolution,
+            info.origin.position.x, info.origin.position.y)
+
+    def _gcost(self, x, y):
+        """全局代价地图上该格的代价；未就绪/出图返回 None。
+
+        0~49 可落脚，50~98 高代价，>=99 内切/致命（车身放不下），100 为未知。
+        """
+        if self.gcost is None:
+            return None
+        arr, res, ox, oy = self.gcost
+        col = int((x - ox) / res)
+        row = int((y - oy) / res)
+        if not (0 <= row < arr.shape[0] and 0 <= col < arr.shape[1]):
+            return None
+        return int(arr[row, col])
+
+    def _pose_stamped(self, x, y, yaw_deg):
+        p = PoseStamped()
+        p.header.frame_id = 'map'
+        p.header.stamp = rospy.Time.now()
+        p.pose.position.x = x
+        p.pose.position.y = y
+        q = yaw_to_quaternion(yaw_deg / 180.0 * pi)
+        p.pose.orientation.x = q[0]
+        p.pose.orientation.y = q[1]
+        p.pose.orientation.z = q[2]
+        p.pose.orientation.w = q[3]
+        return p
+
+    def _make_plan(self, start, goal, tolerance=0.0):
+        """用"当前全局代价地图"试规划一段，返回 (state, info)。
+
+        state = 'ok'          有解，info 形如 '128 点 / 3.42m'
+                'blocked'     无解（plan.poses 为空），即 move_base 会说
+                              Failed to find a valid plan 的那种情况
+                'unavailable' 服务没接上/调用异常，调用方应回退静态判据
+        """
+        if self.plan_client is None:
+            return 'unavailable', 'make_plan 服务不可用'
+        try:
+            resp = self.plan_client(self._pose_stamped(*start),
+                                    self._pose_stamped(*goal),
+                                    tolerance)
+        except rospy.ServiceException as exc:
+            return 'unavailable', '调用异常: %s' % exc
+        poses = resp.plan.poses
+        if not poses:
+            return 'blocked', 'plan.poses 为空'
+        length = sum(hypot(b.pose.position.x - a.pose.position.x,
+                           b.pose.position.y - a.pose.position.y)
+                     for a, b in zip(poses[:-1], poses[1:]))
+        return 'ok', '%d 点 / %.2fm' % (len(poses), length)
+
+    def _log_plan_block(self, index, start, target):
+        """全局代价地图无解时打印可定位的证据：起点/中点/终点的代价。
+
+        截图只能看出"挡板附近有代价区"，真正决定成败的是失败那一刻
+        Global Costmap 上这三个点的值：终点 >=50 说明坐标本身压在挡板/墙上；
+        终点干净而中点高，说明是通道被截断（中转点要换入口）。
+        """
+        if start is None:
+            rospy.logwarn('[Navi] goals[%s] 无可用位姿，无法打印代价分布', index)
+            return
+        mid = ((start[0] + target[0]) / 2.0, (start[1] + target[1]) / 2.0)
+        for name, (x, y) in (('起点', start[:2]), ('中点', mid),
+                             ('终点', target[:2])):
+            cost = self._gcost(x, y)
+            rospy.logwarn('[Navi] goals[%s] %s (%.2f, %.2f) 全局代价 %s',
+                          index, name, x, y,
+                          'n/a（未收到 costmap）' if cost is None else cost)
+        goal_cost = self._gcost(target[0], target[1])
+        if goal_cost is not None and goal_cost >= 50:
+            rospy.logerr('[Navi] goals[%s] 终点落在高代价/致命区（cost=%d）：'
+                         '坐标压到挡板或墙。检测点沿相机方向退 0.25~0.40m 再试，'
+                         '任务点按实地格框重新标定（_grid_origin/_grid_heading）',
+                         index, goal_cost)
+
+    def _check_transit_chain(self, index, start, waypoints):
+        """逐段用全局代价地图验证中转链，返回"可通的前缀"；首段就不通返回 None。"""
+        current = start
+        passed = []
+        for i, wp in enumerate(waypoints):
+            state, info = self._make_plan(current, wp)
+            if state != 'ok':
+                rospy.logwarn('[Navi] goals[%s] 中转第 %d/%d 段无解（%s：%s）：'
+                              '(%.2f, %.2f) → (%s, %s, %.0f°)',
+                              index, i + 1, len(waypoints), state, info,
+                              current[0], current[1], wp[0], wp[1], wp[2])
+                break
+            rospy.loginfo('[Navi] goals[%s] 中转第 %d/%d 段可解：%s',
+                          index, i + 1, len(waypoints), info)
+            passed.append(wp)
+            current = wp
+        if not passed:
+            return None
+        state, info = self._make_plan(current, GOALS[index])
+        if state == 'ok':
+            rospy.loginfo('[Navi] goals[%s] 中转链末端到目标可解：%s', index, info)
+        else:
+            rospy.logwarn('[Navi] goals[%s] 最后一个已通中转点 (%.2f, %.2f) 到目标'
+                          '仍无解（%s：%s），先走到该点再重新判路',
+                          index, current[0], current[1], state, info)
+        return passed
 
     def _cell_value(self, x, y):
         """静态地图上该点的原始值：-1 未知 / 0 空闲 / >=50 占用；地图外 None。"""
@@ -733,6 +954,8 @@ class NavigationDemo(object):
                     '有效路径。先查全局代价地图上的起点格与目标格是否被占用/未知' \
                     '（RViz 勾选 Global Costmap 的 costmap 层），' \
                     '再看起终点之间是否被新挡板围死、allow_unknown 是否过严'
+            # 失败那一刻的全局代价地图：起点/中点/终点各花多少代价
+            self._log_plan_block(-1, (pose[0], pose[1], pose[2]), target)
         rospy.logwarn('[Navi] 失败段（%s）：位置偏差 %.2fm/容差 %.2f，'
                       '朝向偏差 %.1f°/容差 %.2f°，%s 年龄 %s，当前点余隙 %s → %s',
                       why, dxy, xy_tol, dyaw, degrees(yaw_tol), src,
@@ -826,21 +1049,71 @@ class NavigationDemo(object):
         return True
 
     def goto_via(self, index):
-        """先依次走 TRANSIT[index] 的中转点，再走 GOALS[index]。
+        """优先按"当前全局代价地图"判路，再决定直连还是走中转。
+
+        旧逻辑只查静态 /map：临时挡板不在图上 → 判"直连畅通" → 发目标后
+        move_base 约 15s 报 Failed to find a valid plan（本轮 goals[11]、
+        goals[13]、40、终点 都是这样，加 _goal_timeout 到 60s 也没用）。
+        现在先用 GlobalPlanner 的 make_plan 试规划（请求用的就是实车
+        Global Costmap），poses 为空就在发目标前判掉：
+
+          * 直连可解            -> 直接 goto（跳过中转，省时间）
+          * 直连无解、中转链可解 -> 依次走可通的中转前缀，末段再判路
+          * 直连无解、首段就无解 -> 返回 False，并打印起点/中点/终点代价，
+                                    等现场清障或改 _grid_origin 重标定
+          * make_plan 服务不在   -> 回退旧的静态 /map 判据（_transit_needed）
 
         中转点(出口)失败时：取消目标、停车、记录位姿偏差，然后放弃这个目标。
-        不再"失败就改发远端目标"——那样一次出口失败会接连触发后面几个远端
-        目标，车还卡在原地时只是白白再超时一次。
         """
+        target = GOALS[index]
+        pose, _age, src = self._current_pose(max_age=CORRIDOR_POSE_MAX_AGE)
+        start = None if pose is None else (pose[0], pose[1], pose[2])
+
+        state, info = 'unavailable', '无法确认当前位姿'
+        if start is not None:
+            state, info = self._make_plan(start, target)
+            if state == 'ok':
+                rospy.loginfo('[Navi] goals[%s] 全局代价地图直连可解（%s，起点 %s）'
+                              '→ 跳过中转点', index, info, src)
+                return self.goto(target)
+            if state == 'blocked':
+                rospy.logwarn('[Navi] goals[%s] 全局代价地图直连无解（%s），'
+                              '起点 %s → 目标 (%.2f, %.2f, %.0f°)',
+                              index, info, src, target[0], target[1], target[2])
+                self._log_plan_block(index, start, target)
+
         if not self.enable_transit or index not in TRANSIT:
-            return self.goto(GOALS[index])
-        if not self._transit_needed(index):
-            return self.goto(GOALS[index])
+            if state == 'blocked':
+                # 没有中转配置又没有解：不发目标，避免白等 15s 的失败
+                rospy.logerr('[Navi] goals[%s] 全局代价地图无解且无中转配置，'
+                             '本轮跳过该点', index)
+                return False
+            rospy.logwarn('[Navi] goals[%s] 试规划不可用（%s），直接发目标由 '
+                          'move_base 尝试', index, info)
+            return self.goto(target)
 
         waypoints = TRANSIT[index]
-        rospy.loginfo('[Navi] goals[%s] 走中转路线，共 %d 段', index, len(waypoints))
-        for i, wp in enumerate(waypoints):
-            rospy.loginfo('[Navi] 中转点 %d/%d: %s', i + 1, len(waypoints), wp)
+        if state == 'unavailable':
+            # 服务不可用：退回旧的静态 /map 判据（临时挡板看不见，只能粗判）
+            if not self._transit_needed(index):
+                return self.goto(target)
+            chain = waypoints
+            rospy.logwarn('[Navi] goals[%s] 回退静态判据走中转（%d 段），'
+                          '注意静态图看不到临时挡板', index, len(chain))
+        else:
+            chain = self._check_transit_chain(index, start, waypoints)
+            if chain is None:
+                rospy.logerr('[Navi] goals[%s] 中转链首段在全局代价地图上就无解，'
+                             '不再发目标：先确认挡板位置/换通道入口，或用 '
+                             'route_check.py 复核中转点', index)
+                return False
+            if len(chain) < len(waypoints):
+                rospy.logwarn('[Navi] goals[%s] 只走前 %d/%d 个中转点，'
+                              '到点后重新判路', index, len(chain), len(waypoints))
+
+        rospy.loginfo('[Navi] goals[%s] 走中转路线，共 %d 段', index, len(chain))
+        for i, wp in enumerate(chain):
+            rospy.loginfo('[Navi] 中转点 %d/%d: %s', i + 1, len(chain), wp)
             if self.goto(wp, timeout=self.transit_timeout,
                          param_name='_transit_timeout'):
                 continue
@@ -855,7 +1128,7 @@ class NavigationDemo(object):
                          'n/a' if dyaw is None else '%.1f°' % dyaw,
                          wp[0], wp[1], wp[2], self.transit_timeout)
             return False
-        return self.goto(GOALS[index])
+        return self.goto(target)
 
     def cancel(self):
         self.move_base.cancel_all_goals()
