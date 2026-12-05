@@ -1,8 +1,14 @@
 DWAPlannerROS:
 
 # Robot Configuration Parameters
-  # 巡航上限 0.25 m/s：慢速通过双侧障碍通道，减少来回修正
-  max_vel_x: 0.25
+  # 低速对照第一档：0.25 -> 0.15 m/s（与 max_vel_trans 同步下调）。
+  # 依据：42 号点单段耗时 27.1s 且途中出现 ~30cm 定位跳变，车轮疑似打滑；
+  # 先用低速把"打滑/过冲"与"定位误差"分开，再决定要不要继续调
+  # max_vel_theta(2.0 -> 0.8) 与 xy_goal_tolerance(0.15 -> 0.08~0.10)。
+  # 改这里后必须重启 navigation.launch 才生效，并先用
+  #   rosparam get /move_base/DWAPlannerROS/max_vel_x
+  # 核对实车生效值（车上日志可能带了仓库版没有的诊断改动）。
+  max_vel_x: 0.15
   # 常规巡航不采样倒车（原 -0.4 会让"DWA 一次倒车"看起来像莫名后退）
   min_vel_x: 0.0
 
@@ -12,8 +18,8 @@ DWAPlannerROS:
   max_vel_y: 0.0
   min_vel_y: 0.0
 
-  # 平移速度窗口
-  max_vel_trans: 0.25
+  # 平移速度窗口（与 max_vel_x 同步 0.25 -> 0.15，否则窗口上限不生效）
+  max_vel_trans: 0.15
   # 原 0.2 太高：终点前无法低速微调，也过滤掉慢速直行样本
   min_vel_trans: 0.05
 
@@ -48,6 +54,8 @@ DWAPlannerROS:
   occdist_scale: 0.03
   forward_point_distance: 0.325
   stop_time_buffer: 0.2
+  # 注意：max_vel_x=0.15 时速度到不了 scaling_speed(0.25)，速度缩放在低速段
+  # 基本不生效。降速对照期间先不动它，等确认停准后再整体复核。
   scaling_speed: 0.25
   max_scaling_factor: 0.2
 

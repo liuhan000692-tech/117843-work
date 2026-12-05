@@ -371,6 +371,18 @@ class NavigationDemo(object):
                       why, dxy, dyaw,
                       '未知' if cl is None else '%.2fm' % cl, hint)
 
+    def _log_arrival(self, target):
+        """到点残差：SUCCEEDED 只说明进了容差，残差才知道偏多少。"""
+        dxy, dyaw = self._pose_error(target)
+        if dxy is None:
+            return
+        rospy.loginfo('[Navi] 到点残差：位置 %.2fm（容差 0.15），朝向 %.1f°（容差 0.6°）',
+                      dxy, dyaw)
+        if dxy > 0.10:
+            rospy.logwarn('[Navi] 位置残差 %.2fm 已贴近容差上沿；'
+                          '连续三次都偏同一侧时，先用 goal_accuracy.py 分清'
+                          '定位误差与打滑，再动参数', dxy)
+
     # ------------------- 导航到目标点 -------------------
     def goto(self, p, timeout=None):
         """导航到 [x, y, yaw]；成功返回 True，超时/失败/取消返回 False。"""
@@ -407,6 +419,8 @@ class NavigationDemo(object):
             return False
 
         rospy.loginfo('[Navi] 到达目标点 %s', p)
+        # 到达也记残差：原来日志只有 SUCCEEDED，看不出停在容差哪一侧
+        self._log_arrival(p)
         # 目标已带朝向，move_base 会自己收敛；此处不再额外补转
         return True
 

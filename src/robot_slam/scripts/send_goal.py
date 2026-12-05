@@ -156,6 +156,7 @@ def report(watcher, tag, x, y, yaw, timeout, finished, state, reason, elapsed):
              reason if reason else '(无文本)', elapsed))
     if state == GoalStatus.SUCCEEDED:
         print('  [成功] 该点可达。')
+        report_error(watcher, x, y, yaw)
         return 0
     report_error(watcher, x, y, yaw)
     print('  [失败] 排查方向：')
