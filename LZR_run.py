@@ -110,6 +110,10 @@ GRID_CELLS = {
     10: 14, 11: 44, 12: 68, 13: 38,
 }
 
+# 模板 1 的右侧路线候选。格号和车头角度均使用赛场坐标。
+# 第 15 格是离开第 14 格的东向出口，后两点须按现场代价图验证。
+TEMPLATE1_EAST_VIA = [(15, 90.0), (24, 0.0), (35, 0.0)]
+
 # ==================== 中转点（分段绕行） ====================
 # 用途：把"大角度起步 + 长距离绕行"拆成几段短距离直行，避免 DWA 在窄处
 #       找不到可行起步轨迹、move_base 反复原地旋转恢复。
@@ -234,6 +238,8 @@ class NavigationDemo(object):
         # 不填则按理想坐标直接用（= 假定 map 与赛场格网重合）。
         self.grid_origin = rospy.get_param('~grid_origin', '')
         self.grid_heading = float(rospy.get_param('~grid_heading', 0.0))
+        self.grid_transform = None
+        self.template1_east_route = rospy.get_param('~template1_east_route', False)
 
         # 检测点后退：检测点取格心距墙约 0.4m，若相机视野不够或该点被挡板
         # 压住，可沿"相机观察方向的反方向"整体后退这一段距离（默认 0 不改动）：
@@ -326,11 +332,9 @@ class NavigationDemo(object):
 
         theta = radians(self.grid_heading)
         c, s = cos(theta), sin(theta)
-        for index, cell in GRID_CELLS.items():
-            x, y, yaw = GOALS[index][:3]
-            GOALS[index][0] = ox + x * c - y * s
-            GOALS[index][1] = oy + x * s + y * c
-            GOALS[index][2] = (yaw + self.grid_heading + 180.0) % 360.0 - 180.0
+        self.grid_transform = (ox, oy, c, s)
+        for index in GRID_CELLS:
+            GOALS[index][:] = self._grid_to_map(*GOALS[index])
         rospy.loginfo('[Grid] 已按 1 号格中心 (%.2f, %.2f)、1->10 朝向 %.0f° 换算 %d 个'
                       '格网点；任务点 31 -> (%.2f, %.2f)，检测点 1(格14) -> (%.2f, %.2f)',
                       ox, oy, self.grid_heading, len(GRID_CELLS),
@@ -339,6 +343,11 @@ class NavigationDemo(object):
             rospy.logwarn('[Grid] TRANSIT 里的中转点是上一轮布局的实测 map 坐标，'
                           '不参与本次换算；格网平移/旋转后必须先复核这些入口，'
                           '否则中转链会指向错误位置')
+
+    def _grid_to_map(self, x, y, yaw):
+        ox, oy, c, s = self.grid_transform
+        return [ox + x * c - y * s, oy + x * s + y * c,
+                (yaw + self.grid_heading + 180.0) % 360.0 - 180.0]
 
     def _apply_detect_backoff(self):
         """检测点沿"相机观察方向的反方向"整体后退 detect_backoff 米。
@@ -509,7 +518,7 @@ class NavigationDemo(object):
         p.pose.orientation.w = q[3]
         return p
 
-    def _make_plan(self, start, goal, tolerance=0.0):
+    def _make_plan(self, start, goal, tolerance=0.0, east_axis=None):
         """用"当前全局代价地图"试规划一段，返回 (state, info)。
 
         state = 'ok'          有解，info 形如 '128 点 / 3.42m'
@@ -528,6 +537,13 @@ class NavigationDemo(object):
         poses = resp.plan.poses
         if not poses:
             return 'blocked', 'plan.poses 为空'
+        if east_axis is not None:
+            ex, ey = east_axis
+            westward = max((start[0] - p.pose.position.x) * ex
+                           + (start[1] - p.pose.position.y) * ey for p in poses)
+            # 容许少量栅格与定位误差，挡住绕回旧西侧通道的路线。
+            if westward > 0.08:
+                return 'blocked', '东向出口预规划先向西绕 %.2fm' % westward
         length = sum(hypot(b.pose.position.x - a.pose.position.x,
                            b.pose.position.y - a.pose.position.y)
                      for a, b in zip(poses[:-1], poses[1:]))
@@ -1048,6 +1064,47 @@ class NavigationDemo(object):
         # 目标已带朝向，move_base 会自己收敛；此处不再额外补转
         return True
 
+    def _goto_template1_second_detection(self, target):
+        """模板 1 的 14→44，运动前逐段按实际停车位姿验路。"""
+        if self.grid_transform is None:
+            rospy.logerr('[模板1] 请先用实测 _grid_origin 和 _grid_heading 标定格网')
+            return False
+
+        start, _, _ = self._current_pose(max_age=CORRIDOR_POSE_MAX_AGE)
+        first = GOALS[10]
+        xy_tolerance, _ = self._tolerances()
+        if start is None or hypot(start[0] - first[0], start[1] - first[1]) > xy_tolerance:
+            rospy.logwarn('[模板1] 车未停在第一检测点附近，跳过 14→44 路线')
+            return False
+
+        via = []
+        for cell, yaw in TEMPLATE1_EAST_VIA:
+            row, column = divmod(cell - 1, 9)
+            via.append((cell, self._grid_to_map(row * 0.4, column * 0.4, yaw)))
+        _, _, c, s = self.grid_transform
+        east_axis = (-s, c)
+
+        for i, (cell, goal) in enumerate(via + [(44, target)]):
+            if i > 0:
+                start, _, _ = self._current_pose(max_age=CORRIDOR_POSE_MAX_AGE)
+            if start is None:
+                rospy.logwarn('[模板1] 车位不可用，跳过到 %d 号格的导航', cell)
+                return False
+            state, detail = self._make_plan(start, goal,
+                                            east_axis=east_axis if i == 0 else None)
+            if state != 'ok':
+                rospy.logwarn('[模板1] 到 %d 号格未发目标（%s）：%s', cell, state, detail)
+                return False
+            rospy.loginfo('[模板1] 到 %d 号格 %s 有全局路径（%s）', cell, goal, detail)
+            if i < len(via):
+                arrived = self.goto(goal, timeout=self.transit_timeout,
+                                    param_name='_transit_timeout')
+            else:
+                arrived = self.goto(goal)
+            if not arrived:
+                return False
+        return True
+
     def goto_via(self, index):
         """优先按"当前全局代价地图"判路，再决定直连还是走中转。
 
@@ -1066,6 +1123,8 @@ class NavigationDemo(object):
         中转点(出口)失败时：取消目标、停车、记录位姿偏差，然后放弃这个目标。
         """
         target = GOALS[index]
+        if index == 11 and self.template1_east_route:
+            return self._goto_template1_second_detection(target)
         pose, _age, src = self._current_pose(max_age=CORRIDOR_POSE_MAX_AGE)
         start = None if pose is None else (pose[0], pose[1], pose[2])
 
@@ -1195,9 +1254,10 @@ class NavigationDemo(object):
         self.clue = 1
 
         rospy.loginfo('接收到启动信号，开始执行任务')
-        rospy.loginfo('[任务] 中转绕行: %s',
-                      '按 /map 判据格+直连走廊自动判断' if self.enable_transit
-                      else '已关闭(_enable_transit:=false)，全部直连')
+        if self.template1_east_route:
+            rospy.loginfo('[任务] 模板 1 东向路线已启用（第一检测点 → 第二检测点）')
+        rospy.loginfo('[任务] 普通导航先试全局规划，中转回退：%s',
+                      '允许' if self.enable_transit else '关闭')
         if self.grid is not None:
             arr, res, ox, oy = self.grid
             rospy.loginfo('[任务] 底图: %dx%d @ %.3fm/cell, origin=[%.2f, %.2f]',
