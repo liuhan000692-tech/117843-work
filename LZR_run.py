@@ -275,6 +275,10 @@ class NavigationDemo(object):
         self.grid_heading = float(rospy.get_param('~grid_heading', 0.0))
         self.grid_transform = None
         self.template1_east_route = rospy.get_param('~template1_east_route', False)
+        # 东向路线的中间格（格号:到达朝向），默认见 TEMPLATE1_EAST_VIA。
+        # 现场若 35 号格被挡板占住，直接换格号即可，不必改源码：
+        #   _template1_via:="15:90,24:0,36:90"
+        self.template1_via = rospy.get_param('~template1_via', '')
 
         # 检测点后退：检测点取格心距墙约 0.4m，若相机视野不够或该点被挡板
         # 压住，可沿"相机观察方向的反方向"整体后退这一段距离（默认 0 不改动）：
@@ -1363,6 +1367,31 @@ class NavigationDemo(object):
         except (IndexError, ValueError):
             return None
 
+    def _template1_via_cells(self):
+        """解析 ~template1_via（形如 "15:90,24:0,35:0"），非法项跳过。
+
+        返回 [(格号, 到达朝向度)]；未配置或全部非法时回退 TEMPLATE1_EAST_VIA。
+        """
+        if not self.template1_via:
+            return TEMPLATE1_EAST_VIA
+        cells = []
+        for item in str(self.template1_via).split(','):
+            item = item.strip()
+            if not item:
+                continue
+            cell_text, _, yaw_text = item.partition(':')
+            try:
+                cells.append((int(cell_text),
+                              float(yaw_text) if yaw_text else 0.0))
+            except ValueError:
+                rospy.logwarn('[模板1] _template1_via 里 %r 格式应为 格号:朝向，已跳过',
+                              item)
+        if not cells:
+            rospy.logwarn('[模板1] _template1_via=%r 解析不出格号，回退默认 %s',
+                          self.template1_via, TEMPLATE1_EAST_VIA)
+            return TEMPLATE1_EAST_VIA
+        return cells
+
     def _goto_template1_second_detection(self, target):
         """模板 1 的 14→44，运动前逐段按实际停车位姿验路。"""
         if self.grid_transform is None:
@@ -1376,8 +1405,11 @@ class NavigationDemo(object):
             rospy.logwarn('[模板1] 车未停在第一检测点附近，跳过 14→44 路线')
             return False
 
+        via_cells = self._template1_via_cells()
+        rospy.loginfo('[模板1] 中转格 %s → 目标 goals[11] %s',
+                      ', '.join('%d(%.0f°)' % c for c in via_cells), target)
         via = []
-        for cell, yaw in TEMPLATE1_EAST_VIA:
+        for cell, yaw in via_cells:
             row, column = divmod(cell - 1, 9)
             via.append((cell, self._grid_to_map(row * 0.4, column * 0.4, yaw)))
         _, _, c, s = self.grid_transform
@@ -1654,6 +1686,7 @@ def main():
               transit_timeout=navi.transit_timeout,
               enable_transit=navi.enable_transit,
               template1_east_route=navi.template1_east_route,
+              template1_via=navi.template1_via or '(默认 %s)' % (TEMPLATE1_EAST_VIA,),
               grid_origin=navi.grid_origin or '(未标定)',
               grid_heading=navi.grid_heading,
               detect_backoff=navi.detect_backoff,

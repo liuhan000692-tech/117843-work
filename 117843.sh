@@ -157,7 +157,12 @@ start_tab "tts"       "sleep 11; $SRC; python3 $WORKSPACE/src/TTS_audio/scripts/
 MISSION_ARGS="${MISSION_ARGS:-}"
 if [ "$MODE" = "template1" ]; then
   MISSION_ARGS="$MISSION_ARGS _template1_east_route:=true _grid_origin:=$2 _grid_heading:=$3"
+  MISSION_BANNER="echo '=== mission 日志窗口（模板1 东向路线）==='; echo '  唤醒前必须看到: [Grid] 已按…换算 / 模板1东向路线=启用'; echo '  第一检测点后看: [模板1] 到 15 号格 … 有全局路径'; echo \"  文件日志: $WORKSPACE/logs/run_*.log\""
   echo "模板 1 东向路线: $WORKSPACE/LZR_run.py，格网原点=$2，朝向=$3°"
+  echo "任务日志看 mission 标签页；文件日志 $WORKSPACE/logs/run_*.log"
+else
+  MISSION_BANNER="echo '=== mission 日志窗口（普通模式 nav）==='; echo '  本轮不会走 14 -> 15 东向路线（_template1_east_route 未开）'; echo '  要跑模板1: ./117843.sh template1 x,y heading'; echo \"  文件日志: $WORKSPACE/logs/run_*.log\""
+  echo "普通导航模式（不含模板1 东向路线）；任务日志看 mission 标签页"
 fi
-start_tab "mission"   "sleep 12; $SRC; python3 $WORKSPACE/LZR_run.py $MISSION_ARGS"
+start_tab "mission"   "sleep 12; $SRC; $MISSION_BANNER; python3 $WORKSPACE/LZR_run.py $MISSION_ARGS; echo ''; echo '=== LZR_run.py 已退出，完整日志见 $WORKSPACE/logs/ ==='"
 start_tab "wakeup"    "sleep 13; $SRC; cd $WORKSPACE/src/robot_slam/scripts && python3 start.py"
