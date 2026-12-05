@@ -12,7 +12,8 @@
   python3 send_goal.py --route 11         # 按 LZR_run.py 的 TRANSIT[11] 逐段复跑
 
 输出：
-  发出后等待结果，打印 state / reason / 耗时；失败时给出排查方向。
+  发出后等待结果，打印 state / reason / 耗时；失败时再打印结束位姿偏差
+  （位置偏差 m、朝向偏差 °），用来区分"转不出去"和"只差朝向没收敛"。
 只通过 actionlib 发目标，不直接发布 /cmd_vel。
 '''
 import argparse
@@ -23,9 +24,8 @@ import sys
 import actionlib
 import rospy
 from actionlib_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
-from std_msgs.msg import String
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -40,6 +40,28 @@ STATUS_NAME = {
 
 def yaw_to_quaternion(yaw):
     return 0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+
+
+class PoseWatch(object):
+    """持续记录 /amcl_pose，失败时用来区分"转不出去"和"只差朝向"。"""
+
+    def __init__(self):
+        self.pose = None
+        rospy.Subscriber('/amcl_pose', PoseWithCovarianceStamped,
+                         self._cb, queue_size=1)
+
+    def _cb(self, msg):
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self.pose = (p.x, p.y, 2.0 * math.atan2(q.z, q.w))
+
+    def error_to(self, x, y, yaw_deg):
+        """返回 (位置偏差 m, 朝向偏差 °)；没有位姿返回 (None, None)。"""
+        if self.pose is None:
+            return None, None
+        px, py, yaw = self.pose
+        dyaw = (math.radians(yaw_deg) - yaw + math.pi) % (2 * math.pi) - math.pi
+        return math.hypot(x - px, y - py), abs(math.degrees(dyaw))
 
 
 def load_mission():
@@ -106,12 +128,28 @@ def send_one(client, x, y, yaw, frame, timeout):
     return finished, state, reason, elapsed
 
 
-def report(tag, x, y, yaw, timeout, finished, state, reason, elapsed):
+def report_error(watcher, x, y, yaw):
+    """打印结束时的位姿偏差，区分"转不出去"和"只差朝向没收敛"。"""
+    dxy, dyaw = watcher.error_to(x, y, yaw)
+    if dxy is None:
+        print('  结束偏差: 未收到 /amcl_pose，无法计算')
+        return
+    if dxy <= 0.15 and dyaw > 3.0:
+        tail = '  ← 位置已在 0.15m 容差内，只差朝向没收敛'
+    elif dxy <= 0.15:
+        tail = '  ← 位置与朝向都在容差内'
+    else:
+        tail = '  ← 位置还没到，先查出口能否通行/转出去'
+    print('  结束偏差: 位置 %.2fm，朝向 %.1f°%s' % (dxy, dyaw, tail))
+
+
+def report(watcher, tag, x, y, yaw, timeout, finished, state, reason, elapsed):
     print('%s 目标 x=%.2f y=%.2f yaw=%.0f° (超时 %.0fs)'
           % (tag, x, y, yaw, timeout))
     if not finished:
         print('  [超时] %.0fs 内未结束，已取消目标。' % timeout)
         print('         若小车仍在沿有效路径前进，用 --timeout 55 再试。')
+        report_error(watcher, x, y, yaw)
         return 2
     print('  结果: %s(%d) 原因: %s 耗时 %.1fs'
           % (STATUS_NAME.get(state, 'UNKNOWN'), state,
@@ -119,6 +157,7 @@ def report(tag, x, y, yaw, timeout, finished, state, reason, elapsed):
     if state == GoalStatus.SUCCEEDED:
         print('  [成功] 该点可达。')
         return 0
+    report_error(watcher, x, y, yaw)
     print('  [失败] 排查方向：')
     if reason and 'plan' in reason.lower():
         print('    - 规划失败：查目标是否在占用/膨胀区、地图连通性、AMCL 定位')
@@ -127,10 +166,27 @@ def report(tag, x, y, yaw, timeout, finished, state, reason, elapsed):
     else:
         print('    - 看 nav-log 标签页：有 [恢复动作] 就是旋转恢复，'
               '有 [停滞] 就是 DWA 给不出速度')
+    print('    - 若"位置已在容差内、只差朝向"：核对目标 yaw 是否对准下一段，'
+          '当前 yaw_goal_tolerance=0.01rad(0.57°) 很紧')
     return 3
 
 
-def run_route(client, index, frame, timeout):
+def route_audit(route):
+    """打印每段"到点朝向 vs 下一段方向"：差得多说明到点后还要原地转。"""
+    for i, p in enumerate(route):
+        tag = '[%d/%d]' % (i + 1, len(route))
+        if i + 1 >= len(route):
+            print('%s (%.2f, %.2f, %.0f°) 终点，无下一段' % (tag, p[0], p[1], p[2]))
+            continue
+        nxt = route[i + 1]
+        bearing = math.degrees(math.atan2(nxt[1] - p[1], nxt[0] - p[0]))
+        diff = abs((p[2] - bearing + 180.0) % 360.0 - 180.0)
+        print('%s (%.2f, %.2f, %.0f°) 下一段方向 %.0f° 差 %.0f°%s'
+              % (tag, p[0], p[1], p[2], bearing, diff,
+                 '  ← 偏大，到点后要原地转' if diff > 45 else ''))
+
+
+def run_route(client, index, frame, timeout, watcher):
     """按 TRANSIT[index] 逐段复跑，任一段失败即停。"""
     goals, transit = load_mission()
     if not goals or not (0 <= index < len(goals)):
@@ -138,9 +194,10 @@ def run_route(client, index, frame, timeout):
         return 1
     route = list(transit.get(index, [])) + [goals[index]]
     print('复跑 goals[%d] 的中转路线，共 %d 段' % (index, len(route)))
+    route_audit(route)
     for i, p in enumerate(route):
         tag = '[%d/%d]' % (i + 1, len(route))
-        rc = report(tag, p[0], p[1], p[2], timeout,
+        rc = report(watcher, tag, p[0], p[1], p[2], timeout,
                     *send_one(client, p[0], p[1], p[2], frame, timeout))
         if rc != 0:
             print('[中止] 第 %d 段未通过，先修这一段再复跑整条路线' % (i + 1))
@@ -159,10 +216,13 @@ def main():
         print('[失败] move_base 未就绪，先确认 navigation.launch 已启动')
         return 1
 
-    if args.route is not None:
-        return run_route(client, args.route, args.frame, args.timeout)
+    watcher = PoseWatch()
+    rospy.sleep(0.3)  # 等一帧 /amcl_pose，失败时才能给出偏差
 
-    return report('发送', args.x, args.y, args.yaw, args.timeout,
+    if args.route is not None:
+        return run_route(client, args.route, args.frame, args.timeout, watcher)
+
+    return report(watcher, '发送', args.x, args.y, args.yaw, args.timeout,
                   *send_one(client, args.x, args.y, args.yaw,
                             args.frame, args.timeout))
 

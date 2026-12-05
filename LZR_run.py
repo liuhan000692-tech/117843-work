@@ -14,8 +14,8 @@ Author:Zachary
   * 所有开环位移动作统一走 _drive_for()，无论正常结束还是异常中断都会发零速，
     避免残留 linear.x/linear.y 让底盘继续行驶。
   * 每次启动重置 clue / task_numbers，重复触发不会沿用上次线索。
-  * 需要绕行的路段走 TRANSIT 表的中转点（goto_via），每段单独计时；
-    中转点失败只回落到直连目标点，不会因此跳过后续检测点。
+  * 需要绕行的路段走 TRANSIT 表的中转点（goto_via），每段单独计时；出口段
+    失败就取消目标、停车、记录位姿偏差并放弃该目标，不再改发远端目标。
   * 任务开始前读 /amcl_pose 与 /map 计算起点余隙：小于车体外接半径(默认
     0.234m) 时原地转不出去，先沿车头方向直行 0.35~0.80m 再转向（起步段）。
   * 视觉服务返回 success=False（采集失败/云端失败）时按"无线索"处理并记录原因。
@@ -25,7 +25,7 @@ import numpy as np
 import rospy
 from actionlib_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
-from math import atan2, cos, degrees, pi, sin
+from math import atan2, cos, degrees, hypot, pi, sin
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import String
@@ -78,7 +78,7 @@ GOALS = [
 # 下表针对 goals[10] 检测点4 -> goals[11] 检测点3：
 #   * 起点朝 180°，而两点直连方向约 39°，直连在 (0.88, 2.24) 被中央挡板挡住
 #     （route_check.py 实测最小余隙 0.000m）；
-#   * 首段先向南退半步（0.30, 1.30），把起步转向从 141° 降到 90°；
+#   * 首段先向南退半步（0.30, 1.30），把起步转向从 141° 降到 94°；
 #   * 之后沿南侧通道东行、再北上东侧通道，全程最小余隙 0.24m（> 车体外接
 #     半径 0.234m），五段中转均为 0.3~1.6m 的短直行，合计约 5.1m。
 #
@@ -343,6 +343,34 @@ class NavigationDemo(object):
     def _feedback_cb(self, feedback):
         pass
 
+    # ------------------- 失败定位 -------------------
+    def _pose_error(self, target):
+        """返回 (到目标的位置偏差 m, 朝向偏差 °)；拿不到位姿时返回 (None, None)。"""
+        if self.pose is None:
+            return None, None
+        x, y, yaw = self.pose
+        dxy = hypot(target[0] - x, target[1] - y)
+        dyaw = (target[2] / 180.0 * pi - yaw + pi) % (2 * pi) - pi
+        return dxy, abs(degrees(dyaw))
+
+    def _log_goal_failure(self, target, why):
+        """失败时打印位姿偏差，区分"转不出去"和"只差朝向没收敛"。"""
+        dxy, dyaw = self._pose_error(target)
+        if dxy is None:
+            rospy.logwarn('[Navi] 失败段（%s）：未收到 /amcl_pose，无法给出偏差', why)
+            return
+        cl = self.clearance(self.pose[0], self.pose[1])
+        if dxy <= 0.15 and dyaw > 3.0:
+            hint = '位置已在 0.15m 容差内、只差朝向没收敛'
+        elif dxy <= 0.15:
+            hint = '位置和朝向都在容差内'
+        else:
+            hint = '位置还没到，先查出口是否可通行/能否转出去'
+        rospy.logwarn('[Navi] 失败段（%s）：位置偏差 %.2fm，朝向偏差 %.1f°，'
+                      '当前点余隙 %s → %s',
+                      why, dxy, dyaw,
+                      '未知' if cl is None else '%.2fm' % cl, hint)
+
     # ------------------- 导航到目标点 -------------------
     def goto(self, p, timeout=None):
         """导航到 [x, y, yaw]；成功返回 True，超时/失败/取消返回 False。"""
@@ -368,12 +396,14 @@ class NavigationDemo(object):
             self.move_base.cancel_goal()
             rospy.logwarn('[Navi] 导航超时(%.0fs)，已取消目标: %s', timeout, p)
             self.stop_base()
+            self._log_goal_failure(p, '超时 %.0fs' % timeout)
             return False
 
         state = self.move_base.get_state()
         if state != GoalStatus.SUCCEEDED:
             rospy.logwarn('[Navi] 导航未成功 state=%s，目标: %s', state, p)
             self.stop_base()
+            self._log_goal_failure(p, 'state=%s' % state)
             return False
 
         rospy.loginfo('[Navi] 到达目标点 %s', p)
@@ -383,7 +413,9 @@ class NavigationDemo(object):
     def goto_via(self, index):
         """先依次走 TRANSIT[index] 的中转点，再走 GOALS[index]。
 
-        中转点失败时不再死磕：记录后直接尝试目标点，让 move_base 自己绕。
+        中转点(出口)失败时：取消目标、停车、记录位姿偏差，然后放弃这个目标。
+        不再"失败就改发远端目标"——那样一次出口失败会接连触发后面几个远端
+        目标，车还卡在原地时只是白白再超时一次。
         """
         if not self.enable_transit or index not in TRANSIT:
             return self.goto(GOALS[index])
@@ -394,8 +426,17 @@ class NavigationDemo(object):
             rospy.loginfo('[Navi] 中转点 %d/%d: %s', i + 1, len(waypoints), wp)
             if self.goto(wp, timeout=self.transit_timeout):
                 continue
-            rospy.logwarn('[Navi] 中转点 %s 失败，改为直接尝试目标点', wp)
-            break
+            self.move_base.cancel_all_goals()
+            self.stop_base()
+            dxy, dyaw = self._pose_error(wp)
+            rospy.logerr('[Navi] goals[%s] 第 %d 段中转失败，已取消并停车；'
+                         '位置偏差 %s，朝向偏差 %s。先单测这个出口：'
+                         'send_goal.py --x %.2f --y %.2f --yaw %.0f --timeout %.0f',
+                         index, i + 1,
+                         'n/a' if dxy is None else '%.2fm' % dxy,
+                         'n/a' if dyaw is None else '%.1f°' % dyaw,
+                         wp[0], wp[1], wp[2], self.transit_timeout)
+            return False
         return self.goto(GOALS[index])
 
     def cancel(self):
