@@ -158,29 +158,52 @@ TEMPLATE1_MAX_WEST_DRIFT = 0.08
 #
 # 4s/6 次是误杀源头：从起点起步先原地转向 4s，planner 2Hz 正好发 8 条路径，
 # 平移始终 0，旧判据只看 (x, y) 不看 yaw，于是"正常起步转向"被判成卡滞并
-# 立刻取消目标，车就再也不动了。现在窗口放到 8s、条数提到 12，且把朝向变化
-# 也算作"有动作"（见 _wait_goal_outcome 里的 turned）。
-STUCK_WINDOW = 8.0
+# 立刻取消目标，车就再也不动了。现在把朝向变化也算作"有动作"（见
+# _wait_goal_outcome 里的 turned），窗口 8s -> 6s。
+#
+# 注意 STUCK_MIN_PLANS 实际上已经不起筛选作用：现场日志出现过
+# "8.0s 内 64 次新路径"，而 plan_times 是 deque(maxlen=64)，
+# 说明 /move_base/NavfnROS/plan 实际发布频率约 8Hz（planner_frequency 写的是
+# 2.0，但 make_plan 服务调用也会 publish 同一条话题），6s 窗口内条目必然
+# 远超 12。真正的闸门是"STUCK_WINDOW 内平移 < STUCK_MAX_MOVE 且转向
+# < STUCK_MAX_TURN"，条数只作为"规划器仍在工作"的健全性检查。
+# 所以调小 STUCK_MIN_PLANS 没有任何加速效果，别再改它。
+STUCK_WINDOW = 6.0
 STUCK_MIN_PLANS = 12
 STUCK_MAX_MOVE = 0.05
 # 原地转向超过该角度视为"在动"，重置卡滞基准（deg）
 STUCK_MAX_TURN = 8.0
 STUCK_FINAL_MARGIN = 0.35
 
-# 脱困候选：以实际停车位为基准，前/后/左/右各两档。
+# 脱困候选：以实际停车位为基准，前/后/左/右各三档。
 # 必须明显大于 dwa 的 xy_goal_tolerance(0.20)，否则发 0.22m 的脱困目标时
 # DWA 认为"已在容差内"直接 SUCCEEDED，车只挪 2cm，_execute_escape 核对
 # moved >= ESCAPE_MIN_MOVE(0.10) 必然失败 —— 脱困 100% 失败并中止本段。
-# 取 0.35/0.45：比 0.20 + 0.10 还多留 5cm 余量，保证能真正挪出去。
-ESCAPE_DISTANCES = (0.35, 0.45)
+# 取 0.35/0.45/0.60：0.35 是"刚出膨胀带"的最小值，0.60 用于退过一次
+# inflation_radius(0.22)+车长(0.38) 的整块贴边区。
+# 加了第三档只在 ESCAPE_STALL_ABORT 提前掐断的前提下才是"加速"：
+# 每个废候选最多 4s，12 个候选全废也只要 ~48s；不做提前掐断时
+# 12 个候选各等满 ESCAPE_TIMEOUT 反而会把单段拖到 2 分钟以上。
+ESCAPE_DISTANCES = (0.35, 0.45, 0.60)
 # 执行判据：TF 核对到的实际位移 >= 该值才算"脱困成功"（约等于 xy_goal_tolerance
 # 0.20 的一半——20cm 容差内短目标返回 SUCCEEDED 可能只走了几厘米）
 ESCAPE_MIN_MOVE = 0.10
 # 单个候选的执行上限：到点/到位/超时任一命中即取消，避免冲过头
 ESCAPE_TIMEOUT = 12.0
-# 候选的路径长度上限系数：L > 2*直线 + 0.10 视为"明显绕远"直接排除
-ESCAPE_DETOUR_RATIO = 2.0
-ESCAPE_DETOUR_SLACK = 0.10
+# 停滞提前掐断：单个候选执行 ESCAPE_STALL_ABORT 秒后位移仍 < ESCAPE_STALL_MOVE，
+# 就判定"move_base 根本推不动"，立刻取消、不再等满 ESCAPE_TIMEOUT。
+# 依据：现场日志里 5 个候选各耗 12s、TF 位移全是 0.00m —— 冤枉的 60s 全在
+# 等"不会发生的事"。有这一条，12s -> 4s，单段最多省 40s。
+ESCAPE_STALL_ABORT = 4.0
+ESCAPE_STALL_MOVE = 0.02
+# 连续这么多个候选位移不足就直接放弃 move_base 候选、转激光脱困。
+# 连续 0.00m 说明 DWA 压根产不出合法轨迹，再试剩下 10 个也是同一结果。
+ESCAPE_MAX_FAIL = 2
+# 候选的路径长度上限系数：L > 3*直线 + 0.20 视为"明显绕远"直接排除。
+# 2.0 -> 3.0：现场被排除的候选正是"直线 0.45m 但要走 1.06m 绕开挡板"，
+# 这种"绕一圈出去"恰恰是被困时需要的，不应判死。0.10 -> 0.20 同步放宽。
+ESCAPE_DETOUR_RATIO = 3.0
+ESCAPE_DETOUR_SLACK = 0.20
 # 试规划判 blocked 时仍让 move_base 试一次的超时上限。
 # 试规划（NavfnROS/make_plan）只用来"提前判掉必死"，但起点本身贴在
 # 膨胀区、或目标格压边但局部规划能绕过去时它也会报无解；直接 return False
@@ -1635,12 +1658,19 @@ class NavigationDemo(object):
             return False
         rospy.loginfo('[脱困] 起点 (%.2f, %.2f, %.0f°)，可用候选 %d 个（按余隙降序）',
                       start[0], start[1], start[2], len(candidates))
+        fails = 0
         for cand, clearance, _length, detail in candidates:
             rospy.loginfo('[脱困] 试执行 (%s)：最近障碍 %.2fm、全局路径 %s',
                           ', '.join('%.2f' % v for v in cand),
                           9.99 if clearance is None else clearance, detail)
             if self._execute_escape(start, cand):
                 return True
+            fails += 1
+            if fails >= ESCAPE_MAX_FAIL:
+                rospy.logwarn('[脱困] 连续 %d 个候选位移 < %.2fm（move_base 已推不动），'
+                              '放弃剩余 %d 个候选，改走激光保护的开环短挪',
+                              fails, ESCAPE_MIN_MOVE, len(candidates) - fails)
+                return False
             rospy.logwarn('[脱困] 该候选位移不足，换下一个')
         return False
 
@@ -1809,7 +1839,8 @@ class NavigationDemo(object):
     def _execute_escape(self, start, cand):
         """交给 move_base 低速执行一小段，三条退出条件任一命中即取消。
 
-        退出：action 完成 / TF 核对位移 >= ESCAPE_MIN_MOVE / 超 ESCAPE_TIMEOUT。
+        退出：action 完成 / TF 核对位移 >= ESCAPE_MIN_MOVE / 超 ESCAPE_TIMEOUT /
+        ESCAPE_STALL_ABORT 秒后位移仍 < ESCAPE_STALL_MOVE（推不动，提前掐断）。
         15cm 到点容差下，短目标可能返回 SUCCEEDED 却只挪几厘米，
         所以最终能否脱困只认 TF 量到的位移，不看 SUCCEEDED。
         """
@@ -1828,17 +1859,30 @@ class NavigationDemo(object):
         self.move_base.send_goal(
             goal, self._done_cb, self._active_cb, self._feedback_cb)
         begin = rospy.get_time()
+        stalled = False
         while not rospy.is_shutdown():
-            if rospy.get_time() - begin >= ESCAPE_TIMEOUT:
+            elapsed = rospy.get_time() - begin
+            if elapsed >= ESCAPE_TIMEOUT:
                 break
             if self.move_base.wait_for_result(rospy.Duration(0.10)):
                 break
             pose, _age, _src = self._current_pose(max_age=1.0)
             if pose is None:
                 break
-            if hypot(pose[0] - start[0], pose[1] - start[1]) >= ESCAPE_MIN_MOVE:
+            moved_now = hypot(pose[0] - start[0], pose[1] - start[1])
+            if moved_now >= ESCAPE_MIN_MOVE:
+                break
+            # 推不动就提前掐断：现场 5 个候选各耗满 12s、位移全 0.00m，
+            # 这段时间纯粹在等"不会发生的事"。
+            if elapsed >= ESCAPE_STALL_ABORT and moved_now < ESCAPE_STALL_MOVE:
+                stalled = True
                 break
         self._cancel_and_confirm()
+        if stalled:
+            rospy.logwarn('[脱困] (%.2f, %.2f) 已等 %.1fs 位移仍 < %.2fm，'
+                          '判定 move_base 推不动，提前取消（省下 %.1fs）',
+                          cand[0], cand[1], ESCAPE_STALL_ABORT,
+                          ESCAPE_STALL_MOVE, ESCAPE_TIMEOUT - ESCAPE_STALL_ABORT)
 
         pose, _age, _src = self._current_pose(max_age=1.0)
         if pose is None:
