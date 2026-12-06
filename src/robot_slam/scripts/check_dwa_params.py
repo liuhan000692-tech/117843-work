@@ -33,8 +33,8 @@ REF = {
     'min_vel_theta': 0.45,
     'acc_lim_theta': 5.0,
     'controller_frequency': 10.0,
-    'max_vel_x': 0.35,
-    'max_vel_trans': 0.35,
+    'max_vel_x': 0.28,
+    'max_vel_trans': 0.28,
 }
 
 

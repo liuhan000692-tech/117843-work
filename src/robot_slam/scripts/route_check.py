@@ -19,11 +19,11 @@
   python3 route_check.py --at 0.03,0.03
 
 参数说明：
-  --radius        车体外接半径，默认 0.245（= hypot(0.18+0.01, 0.15+0.01)，
-                  即名义外廓叠加 footprint_padding 0.01 后的外接圆）。中心点离
+  --radius        车体外接半径，默认 0.252（= hypot(0.175+0.015, 0.15+0.015)，
+                 即名义外廓叠加 footprint_padding 0.015 后的外接圆）。中心点离
                   障碍小于该值就无法原地转圈，这是 DWA 起步的硬约束。
                   若改了 footprint 或 padding，必须同步这个默认值。
-  --inflation     仅用于报告：余隙小于该值的折点标"窄"（默认 0.20，与
+  --inflation     仅用于报告：余隙小于该值的折点标"窄"（默认 0.22，与
                   costmap_common_params.yaml 的 inflation_radius 一致；
                   改膨胀半径必须同步这里的默认值）。
   --allow-unknown 把未知区当可通行（默认禁止，等价 allow_unknown=false）。
@@ -224,8 +224,8 @@ def main():
     parser.add_argument('--pos', action='append', default=[],
                         help='直接给坐标 x,y（给两次即起点与终点）')
     parser.add_argument('--at', help='只查单点余隙 x,y（如起点 0.03,0.03）')
-    parser.add_argument('--radius', type=float, default=0.245)
-    parser.add_argument('--inflation', type=float, default=0.20)
+    parser.add_argument('--radius', type=float, default=0.252)
+    parser.add_argument('--inflation', type=float, default=0.22)
     parser.add_argument('--allow-unknown', action='store_true')
     parser.add_argument('--emit', action='store_true')
     args = parser.parse_args()
