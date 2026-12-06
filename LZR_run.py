@@ -323,7 +323,10 @@ TIMEOUT_ETA_SPEED = 0.105
 
 # 到点容差的回退值（参数服务器读不到时使用），与 dwa_local_planner_params.yaml 一致
 DEFAULT_XY_TOL = 0.20
-DEFAULT_YAW_TOL = 0.22
+# 0.22 -> 0.25：与 dwa_local_planner_params.yaml 的 yaw_goal_tolerance 同步。
+# 两端不一致时，DWA 已按 0.25 停下、客户端仍按 0.22 等，会把"其实到了"误判成
+# 朝向没到而继续磨蹭，最后吃满 goal_timeout。
+DEFAULT_YAW_TOL = 0.25
 
 TRANSIT_GATE = {
     11: [(0.95, 2.28), (1.20, 2.30), (1.50, 2.30)],
