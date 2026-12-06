@@ -53,6 +53,11 @@ obstacle_layer:
 
 # ---------------- 膨胀层（对应 plugins 里的 name: inflation_layer）----------------
 inflation_layer:
+  # 本节同时作用于全局与局部两张代价地图：move_base.launch.xml 把本文件
+  # 用 ns="global_costmap" 和 ns="local_costmap" 各 load 一次，所以改这一处
+  # 就是两处一起改（global/local_costmap_params.yaml 里没有覆盖 inflation_*）。
+  # 只改一边会出现"全局规划认为窄道能过、局部规划仍按旧半径躲"的错位。
+  #
   # 0.28 -> 0.24 -> 0.20 -> 0.18：0.28 时膨胀区把 0.39m 窄通道两侧各吃掉 0.14m；
   # 0.24 仍比内切圆 0.16m 多出 8cm，检测点紧邻临时挡板时目标格落在
   # 膨胀区内、全局规划直接 Failed，表现为"到不了检测点"。
