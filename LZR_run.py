@@ -33,7 +33,7 @@ Author:Zachary
     定位过期（TF>1s）立即取消并停车；模板 1 的 14->15 段排除向西的脱困点。
   * 短距离脱困只做一次：无候选、位移不足或重试再次卡滞就结束本段并记原因。
   * 任务开始前读 /amcl_pose 与 /map 计算起点余隙：小于车体外接半径(默认
-    0.249m) 时原地转不出去，先沿车头方向直行 0.35~0.80m 再转向（起步段）。
+    0.245m) 时原地转不出去，先沿车头方向直行 0.35~0.80m 再转向（起步段）。
   * 视觉服务返回 success=False（采集失败/云端失败）时按"无线索"处理并记录原因。
 '''
 import actionlib
@@ -41,6 +41,7 @@ import numpy as np
 import os
 import rospy
 import sys
+import threading
 from actionlib_msgs.msg import GoalStatus
 from collections import deque
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
@@ -48,6 +49,7 @@ from math import atan2, cos, degrees, floor, hypot, pi, radians, sin
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import OccupancyGrid, Path
 from nav_msgs.srv import GetPlan
+from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 
 # 到点核对要用 map->base_link 的实时值与新鲜度，复用仓库里的 tf_lite
@@ -169,10 +171,28 @@ ESCAPE_DETOUR_SLACK = 0.10
 # 膨胀区、或目标格压边但局部规划能绕过去时它也会报无解；直接 return False
 # 会让车纹丝不动。给一次机会，但不能白等满 goal_timeout(35s)。
 BLOCKED_TRY_TIMEOUT = 15.0
-# 车体轮廓（footprint 0.36x0.30 + padding 0.01）：用于候选点的代价采样。
+
+# ==================== 激光保护的开环短距脱困 ====================
+# 使用场景：车心擦进内切区（发布值 99）或势场回溯失败时，GlobalPlanner 会
+# 持续报 "Failed to get a plan from potential..."，一条路径都出不来。这时
+# 把脱困目标再交给 move_base 毫无意义（现场：每次等满 8.2s 后 PREEMPTED）。
+# 唯一出路是自己用极低速 + 每 50ms 查激光急停，把车挪出禁区，再清图交回去。
+#
+# 速度取 0.10/0.08，比 DWA 的 max_vel_x(0.15) 更低；位移 0.10m 足够把车心
+# 从 253 边界拉出来（栅格 0.02m，往内 5 格）。全程不与 move_base 抢控制，
+# 调用前必须已 cancel_goal + stop_base。
+LASER_ESCAPE_V = 0.10           # 直行/后退速度 m/s
+LASER_ESCAPE_VY = 0.08          # 横移速度 m/s（麦轮）
+LASER_ESCAPE_DIST = 0.10        # 目标位移 m
+LASER_ESCAPE_TIMEOUT = 3.0      # 单次上限 s
+LASER_STOP_FRONT = 0.30         # 直行/后退的急停距离
+LASER_STOP_SIDE = 0.22          # 横移的急停距离（车半宽 0.15，留 7cm 余量）
+LASER_FRONT_MIN = 0.45         # 允许直行的最低前方余隙
+LASER_SIDE_MIN = 0.32          # 允许横移的最低侧向余隙
+# 车体轮廓（实测 footprint 0.35x0.30 + padding 0.01）：用于候选点的代价采样。
 # 必须与 costmap_common_params.yaml 的 footprint/footprint_padding 同步：
-#   半长 0.18 + 0.01 = 0.19   半宽 0.15 + 0.01 = 0.16
-FOOTPRINT_HALF_LEN = 0.19
+#   半长 0.175 + 0.01 = 0.185   半宽 0.15 + 0.01 = 0.16
+FOOTPRINT_HALF_LEN = 0.185
 FOOTPRINT_HALF_WID = 0.16
 
 # ==================== 检测点兜底（"绝不轻易放弃"） ====================
@@ -242,14 +262,14 @@ _COST_TEXT = {
 #   * 之后沿南侧通道东行、再北上东侧通道，五段中转均为 0.3~1.6m 的短直行，
 #     末段 (2.38,2.70)->(1.6,2.8) 0.79m，绕过挡板北端后向西收进 44 号格心。
 #
-# 用含 padding 的外接圆 0.249m 逐段复核（route_check.py --pos 每段一次）：
+# 用含 padding 的外接圆 0.245m 逐段复核（route_check.py --pos 每段一次）：
 #   0.4,1.6   -> 0.30,1.30   余隙 0.597m  OK
 #   0.30,1.30 -> 0.76,0.84   余隙 0.297m  OK
 #   0.76,0.84 -> 2.24,0.84   余隙 0.260m  贴边（仅多 5mm）
-#   2.24,0.84 -> 2.38,1.12   余隙 0.242m  ← 低于 0.249m，这一段仍要改
+#   2.24,0.84 -> 2.38,1.12   余隙 0.242m  ← 低于 0.245m，这一段仍要改
 #   2.38,1.12 -> 2.38,2.70   余隙 0.280m  OK
 #   2.38,2.70 -> 1.6,2.8     余隙 0.300m  OK
-# 南侧通道净宽约 0.52m，2×0.249=0.498m —— 只剩 2cm 富余，属于"擦着过"：
+# 南侧通道净宽约 0.52m，2×0.245=0.490m —— 只剩 3cm 富余，属于"擦着过"：
 # padding 再回 0.03 就会整条走不通（2×0.277=0.554 > 0.52）。
 # 段 3 还差 13mm，建议改成两段折线或改走北侧；先用命令复核再上车：
 #   python3 src/robot_slam/scripts/route_check.py --pos 2.24,0.84 --pos 2.38,1.12
@@ -334,10 +354,10 @@ class NavigationDemo(object):
         # 打开后会沿车头找 0.35~0.80m 的空点先走一步；找不到则本轮不发第一个检测点。
         self.start_kick = rospy.get_param('~start_kick', 0.0)
         # 能否原地转向的判据半径：必须与 footprint + footprint_padding 一致。
-        # 名义 0.36x0.30 加 0.01 padding 后 = hypot(0.19, 0.16) = 0.249m；
+        # 实测 0.35x0.30 加 0.01 padding 后 = hypot(0.185, 0.16) = 0.245m；
         # 写大了（0.277/0.291）会把本来能转的起点判成"转不出去"，
         # 写小了（0.234）会漏报"余隙不够、一转就蹭"。
-        self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.249)
+        self.min_turn_clearance = rospy.get_param('~min_turn_clearance', 0.245)
         self.start_waypoint = rospy.get_param('~start_waypoint', '')
 
         # 格网标定：GOALS 里的任务点/检测点写的是"以 1 号格中心为 (0,0)、
@@ -389,8 +409,22 @@ class NavigationDemo(object):
         # 新全局路径时间戳：卡滞判据靠它区分"规划器在反复重算"与"车在正常走"。
         # 名字由 base_global_planner=global_planner/GlobalPlanner 决定。
         self.plan_times = deque(maxlen=64)
+        # 最近若干条全局路径是否为空。规划器算不出路时仍会 publish 一个
+        # poses 为空的 Path，卡滞判据照样计入"有重算"，但此时把脱困目标再交给
+        # move_base 只会白等（现场就是 8.2s × 多个候选的空转），要直接转激光脱困。
+        self.plan_empty = deque(maxlen=8)
         rospy.Subscriber('/move_base/GlobalPlanner/plan', Path,
                          self._plan_cb, queue_size=5)
+
+        # 激光：脱困兜底要在 move_base 完全算不出路时自己低速挪出来，
+        # 全靠这一帧数据做急停保护。与代价地图用的 /scan_filtered 同一话题。
+        self.scan_lock = threading.Lock()
+        self.scan_front = None      # 车头 ±30° 最近距离
+        self.scan_left = None       # 左侧 60~120°
+        self.scan_right = None      # 右侧 -60~-120°
+        self.scan_back = None       # 车尾 ±30°
+        self.scan_time = 0.0
+        rospy.Subscriber('/scan_filtered', LaserScan, self._scan_cb, queue_size=1)
 
         self.move_base = actionlib.SimpleActionClient('move_base', MoveBaseAction)
         if not self.move_base.wait_for_server(rospy.Duration(60)):
@@ -624,9 +658,53 @@ class NavigationDemo(object):
         return float(dist.min())
 
     # ------------------- 全局代价地图试规划 -------------------
-    def _plan_cb(self, _msg):
-        """记录每条新全局路径的时间（只关心频率，不关心内容）。"""
+    def _plan_cb(self, msg):
+        """记录每条新全局路径的时间，并记下它是否为空。
+
+        规划器算不出路时仍会 publish 一个 poses 为空的 Path（global_planner
+        publishPlan 无条件发布），所以时间戳照记，但空路径说明此刻把脱困
+        目标再交给 move_base 只会白等。
+        """
         self.plan_times.append(rospy.get_time())
+        self.plan_empty.append(len(msg.poses) == 0)
+
+    def _scan_cb(self, msg):
+        """把激光按车头前/后/左/右四个扇区取最近距离，供开环脱困急停用。
+
+        角度约定：LaserScan.angle_min + i*increment 是相对激光坐标系的方位角，
+        laser_link 与 base_link 同向（安装后未做旋转），所以 0° 就是车头。
+        无效值（inf/nan/超量程）一律丢弃。
+        """
+        inc = msg.angle_increment
+        lo = msg.range_min if msg.range_min > 0.01 else 0.05
+        hi = msg.range_max if msg.range_max > 0.1 else 10.0
+        zones = {'front': [], 'left': [], 'right': [], 'back': []}
+        ang = msg.angle_min
+        for r in msg.ranges:
+            if r == r and lo <= r <= hi:            # r == r 排除 nan
+                d = degrees((ang + pi) % (2 * pi) - pi)
+                if -30.0 <= d <= 30.0:
+                    zones['front'].append(r)
+                elif 60.0 <= d <= 120.0:
+                    zones['left'].append(r)
+                elif -120.0 <= d <= -60.0:
+                    zones['right'].append(r)
+                elif abs(d) >= 150.0:
+                    zones['back'].append(r)
+            ang += inc
+        with self.scan_lock:
+            for key, vals in zones.items():
+                if vals:
+                    setattr(self, 'scan_' + key, min(vals))
+            self.scan_time = rospy.get_time()
+
+    def _scan_snapshot(self, max_age=0.6):
+        """返回 (front, left, right, back)；数据过期返回 None。"""
+        with self.scan_lock:
+            if rospy.get_time() - self.scan_time > max_age:
+                return None
+            return (self.scan_front, self.scan_left,
+                    self.scan_right, self.scan_back)
 
     def _gcost_cb(self, msg):
         info = msg.info
@@ -971,7 +1049,7 @@ class NavigationDemo(object):
         注意 ~start_kick 默认已是 0（关闭）：本函数只在显式打开时才做检查，
         关闭时直接返回 'enough'，任务照常发第一个检测点。
 
-        起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.249m），
+        起点余隙小于车体外接半径时（实测 (0.03, 0.03) 只有 0.180m < 0.245m），
         move_base 无法在原地转向：全局路径一开始就要拐弯，DWA 出不了可行轨迹，
         只能落到 rotate_recovery 整圈转。先给一个与车头同向的短目标，车不用
         转就能先离开停车位。
@@ -1238,7 +1316,16 @@ class NavigationDemo(object):
                     self._log_goal_failure(p, '脱困后再次卡滞')
                     return False
                 retry_left -= 1
-                if not self._short_escape(p, east_departure):
+                escaped = self._short_escape(p, east_departure)
+                if not escaped:
+                    # move_base 候选全灭时，最后用激光保护的开环短挪把车拽出
+                    # 内切区；成功则清图后重试原目标，不至于整段作废。
+                    rospy.logwarn('[Navi] move_base 脱困候选全部无效，'
+                                  '改用激光保护的开环短挪')
+                    escaped = self._laser_escape('候选耗尽')
+                    if escaped:
+                        self._clear_costmaps('激光脱困后')
+                if not escaped:
                     rospy.logerr('[Navi] 卡滞且脱困未产生有效位移，结束本段：%s', p)
                     self._log_goal_failure(p, '卡滞且无可通脱困点')
                     return False
@@ -1372,12 +1459,92 @@ class NavigationDemo(object):
 
     # ------------------- 短距离脱困 -------------------
     @log_calls()
+    def _laser_escape(self, tag=''):
+        """激光保护下的极低速开环短挪，把车从内切区里拉出来。
+
+        只在 move_base 已经算不出路径、且目标已取消时调用。方向按激光选：
+          1) 正前方 >= 0.45m      -> 直行 0.10 m/s
+          2) 某侧 >= 0.32m 且更宽 -> 横移 0.08 m/s（麦轮）
+          3) 正后方 >= 0.45m      -> 后退 0.10 m/s
+          4) 都不满足             -> 不动，返回 False（宁可不动也不撞）
+        每 50ms 查一次激光，对应方向低于急停阈值立刻停；位移或超时即结束。
+
+        返回是否真的挪出了 >= 一半目标位移。
+        """
+        snap = self._scan_snapshot()
+        if snap is None:
+            rospy.logwarn('[激光脱困] %s：没有可用激光（未订阅到 /scan_filtered '
+                          '或数据超过 0.6s），不做开环移动', tag)
+            return False
+        front, left, right, back = [(-1.0 if v is None else v) for v in snap]
+
+        if front >= LASER_FRONT_MIN:
+            vx, vy, zone, guard = LASER_ESCAPE_V, 0.0, 'front', LASER_STOP_FRONT
+        elif right >= LASER_SIDE_MIN and right >= left:
+            vx, vy, zone, guard = 0.0, -LASER_ESCAPE_VY, 'right', LASER_STOP_SIDE
+        elif left >= LASER_SIDE_MIN:
+            vx, vy, zone, guard = 0.0, LASER_ESCAPE_VY, 'left', LASER_STOP_SIDE
+        elif back >= LASER_FRONT_MIN:
+            vx, vy, zone, guard = -LASER_ESCAPE_V, 0.0, 'back', LASER_STOP_FRONT
+        else:
+            rospy.logwarn('[激光脱困] %s：前 %.2f/左 %.2f/右 %.2f/后 %.2f 都不够，'
+                          '四周无处可挪，保持静止', tag, front, left, right, back)
+            return False
+
+        pose, _age, src = self._current_pose(max_age=1.5)
+        if pose is None:
+            rospy.logwarn('[激光脱困] %s：拿不到位姿（%s），不做开环移动', tag, src)
+            return False
+        start = (pose[0], pose[1])
+        rospy.loginfo('[激光脱困] %s：前 %.2f/左 %.2f/右 %.2f/后 %.2f → '
+                      '向 %s（vx=%.2f vy=%.2f，目标 %.2fm，急停 %.2fm）',
+                      tag, front, left, right, back, zone, vx, vy,
+                      LASER_ESCAPE_DIST, guard)
+
+        msg = Twist()
+        msg.linear.x = vx
+        msg.linear.y = vy
+        deadline = rospy.get_time() + LASER_ESCAPE_TIMEOUT
+        moved = 0.0
+        stop_reason = '超时'
+        idx = ('front', 'left', 'right', 'back').index(zone)
+        while not rospy.is_shutdown() and rospy.get_time() < deadline:
+            self.pub.publish(msg)
+            rospy.sleep(0.05)
+            snap = self._scan_snapshot()
+            if snap is None:
+                stop_reason = '激光中断'
+                break
+            val = snap[idx]
+            if val is None or val < guard:
+                stop_reason = '%s 侧 %.2fm < %.2fm' % (
+                    zone, -1.0 if val is None else val, guard)
+                break
+            pose, _age, _src = self._current_pose(max_age=1.5)
+            if pose is None:
+                stop_reason = '定位中断'
+                break
+            moved = hypot(pose[0] - start[0], pose[1] - start[1])
+            if moved >= LASER_ESCAPE_DIST:
+                stop_reason = '已到位'
+                break
+        self.stop_base()
+        rospy.loginfo('[激光脱困] %s：位移 %.3fm（%s）', tag, moved, stop_reason)
+        return moved >= LASER_ESCAPE_DIST * 0.5
+
     def _short_escape(self, target, east_departure=None):
         """前/后/左/右 0.22~0.25m 候选：验车体扫掠 → 试规划 → 交给 move_base。
 
         返回 True 表示 TF 核对到 >= ESCAPE_MIN_MOVE 的实际位移。
         全程不碰 /cmd_vel，也不用 _drive_for()：速度仍由 DWA 的 max_vel_x 限制。
+        例外：最近几条全局路径全为空（规划器完全算不出路）时，把候选交给
+        move_base 只会每次白等一个 STUCK_WINDOW，此时直接转 _laser_escape()。
         """
+        if len(self.plan_empty) >= 3 and all(self.plan_empty):
+            rospy.logwarn('[脱困] 最近 %d 条全局路径全为空（规划器算不出路），'
+                          '跳过 move_base 候选，改用激光保护的开环短挪',
+                          len(self.plan_empty))
+            return self._laser_escape('空路径')
         pose, _age, src = self._current_pose(max_age=1.0)
         if pose is None:
             rospy.logwarn('[脱困] 定位不可用（%s），不做脱困', src)
@@ -1468,8 +1635,8 @@ class NavigationDemo(object):
         """车体多边形内部网格采样（步长 = 代价栅格），覆盖整块车身。
 
         只采 8 个边界点会漏掉"薄板正好落在两个采样点之间"的情况
-        （实测：4cm 竖板可整块穿过 0.19m 长的车体边而不被任何顶点命中），
-        所以按栅格步长铺满，含 padding 后的 0.38×0.32 车身约 20×17 点。
+        （实测：4cm 竖板可整块穿过 0.185m 长的车体边而不被任何顶点命中），
+        所以按栅格步长铺满，含 padding 后的 0.37×0.32 车身约 19×17 点。
         """
         res = self.gcost[1] if self.gcost is not None else 0.02
         c, s = cos(radians(yaw_deg)), sin(radians(yaw_deg))
@@ -1483,19 +1650,22 @@ class NavigationDemo(object):
                 points.append((x + bl * c - bw * s, y + bl * s + bw * c))
         return points
 
-    def _footprint_pose_status(self, x, y, yaw_deg):
+    def _footprint_pose_status(self, x, y, yaw_deg, ignore_inscribed=False):
         """单个位姿的车体检查，返回 (状态, 最近真实障碍距离)。
 
         中心：内切禁行/真实障碍/未知都拒——那种位置车身确实放不下；
         车体网格：只拒真实障碍、未知、出图；膨胀代价（1~252）不拒，
               因为沿板平行行驶时靠板一侧的车壳本来就落在膨胀区里。
+
+        ignore_inscribed=True 时连"内切禁行"也放行（真实障碍/未知/出图仍拒）。
+        只用于"起点本身已经压在内切区"的场景，见 _sweep_status 的说明。
         """
         cls = self._cost_class(self._gcost(x, y))
-        if cls != 'ok':
+        if cls != 'ok' and not (ignore_inscribed and cls == 'inscribed'):
             return cls, None
         for px, py in self._footprint_samples(x, y, yaw_deg):
             cls = self._cost_class(self._gcost(px, py))
-            if cls != 'ok':
+            if cls != 'ok' and not (ignore_inscribed and cls == 'inscribed'):
                 return cls, None
         return 'ok', self._obstacle_clearance(x, y)
 
@@ -1505,19 +1675,31 @@ class NavigationDemo(object):
         步长默认取代价栅格尺寸（0.02m）：用 0.05m 步长时，0.04m 宽的薄板
         可以正好落在两次插值之间而漏检（离线用例已复现）。
         返回 (状态, 途中最小最近障碍距离)；任一位姿不合法立即返回。
+
+        起点已经压在内切区（99）时，整条通路容忍 inscribed：车就在那儿，
+        沿任何方向挪一步都仍可能落在内切带里。旧实现从 k=0 就开始判，
+        于是前/后/左/右 8 个脱困候选在第 0 步全部返回 inscribed，连正前方
+        1.22m 的空地都被排除，车一步不动（现场就是这种锁死）。
+        真实障碍(100)/未知(-1)/出图仍然一律拒绝，由车体网格点判定。
         """
         if step is None:
             step = self.gcost[1] if self.gcost is not None else 0.02
         dist = hypot(goal[0] - start[0], goal[1] - start[1])
         steps = max(1, int(np.ceil(dist / step)))
         dyaw = (goal[2] - start[2] + 180.0) % 360.0 - 180.0
+        tolerate_inscribed = (
+            self._cost_class(self._gcost(start[0], start[1])) == 'inscribed')
+        if tolerate_inscribed:
+            rospy.loginfo('[扫掠] 起点本身在内切区（%.2f, %.2f），'
+                          '本段只拒真实障碍/未知/出图', start[0], start[1])
         clearance = None
         for k in range(steps + 1):
             t = float(k) / steps
             x = start[0] + (goal[0] - start[0]) * t
             y = start[1] + (goal[1] - start[1]) * t
             yaw = start[2] + dyaw * t
-            status, clr = self._footprint_pose_status(x, y, yaw)
+            status, clr = self._footprint_pose_status(
+                x, y, yaw, ignore_inscribed=tolerate_inscribed)
             if status != 'ok':
                 return status, clearance
             if clr is not None and (clearance is None or clr < clearance):
