@@ -17,16 +17,20 @@ GlobalPlanner:                                  # Also see: http://wiki.ros.org/
                                                 #Needs to have track_unknown_space: true in the obstacle / voxel layer (in costmap_commons_param) to work
   planner_window_x: 0.0                         # default 0.0
   planner_window_y: 0.0                         # default 0.0
-  # 0.5 -> 0.10 -> 0.20 -> 0.35 -> 0.45：0.10 太严，AMCL 漂移 2~3cm 就可能让
-  # 目标格落进膨胀区，全局规划直接失败；0.5 又太松，会把车拉到挡板边硬挤。
-  # 0.35 是为"检测点正上方被临时挡板压住"准备的：挡板（约 0.2m 宽）+ 膨胀区
-  # 0.18 合计约 0.28m，0.45m 的收点半径能在挡板外找到最近合法落脚点，
-  # 使 move_base 返回 SUCCEEDED 而不是 ABORTED（NO VALID PATH / 无法靠拢）。
-  # 改 0.35 -> 0.45 的理由：赛制是"触碰围挡即终止"，但"到不了就认输"同样丢分。
-  # 0.45m 内落到合法格 + 由 LZR_run.mission() 的"0.60m 内就地慢转拍照"兜底，
-  # 绝大多数情况仍能拍到墙上 20cm 高的线索牌；宁可停远 10cm 也不要 ABORTED。
-  # 副作用：其他目标点也可能停在离目标 0.45m 处（任务点入框要求严格，实测若
-  # 发现停偏，用 local.env 的 MISSION_ARGS 单独覆盖本参数或改回 0.20/0.35）。
+  # 0.5 -> 0.10 -> 0.20 -> 0.35 -> 0.45
+  #
+  # 注意：这个参数对当前使用的 global_planner **实际不起作用**。
+  # melodic-devel/global_planner/src/planner_core.cpp 里：
+  #   * makePlanService 只调 3 参 makePlan，从不读 GetPlan 请求里的 tolerance；
+  #   * 3 参会把 default_tolerance_ 传下去，但 4 参 makePlan 函数体里
+  #     完全没有用到 tolerance（没有"目标附近找最近合法格"的实现）。
+  # 也就是说全局规划对目标格是硬判定：目标落在致命/内切格就返回空路径，
+  # 不会自己找 45cm 内的替代落点。真正起兜底作用的是：
+  #   1) LZR_run._plan_mission_goal() 在检测区内按 5cm 网格换点；
+  #   2) LZR_run.goto_via() 在试规划 blocked 时仍放行给 move_base 试一次
+  #      （BLOCKED_TRY_TIMEOUT=15s）；
+  #   3) move_base 的 xy_goal_tolerance(0.20) 决定"最后停多近"。
+  # 保留 0.45 只是因为它换回 navfn 时能生效、且不影响当前行为。
   default_tolerance: 0.45
   
   publish_scale: 100                            # Scale by which the published potential gets multiplied, default 100

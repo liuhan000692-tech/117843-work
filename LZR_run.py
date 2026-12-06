@@ -135,16 +135,27 @@ TEMPLATE1_MAX_WEST_DRIFT = 0.08
 # ==================== 短距离脱困（卡滞） ====================
 # 触发判据（三条同时满足）：
 #   1) 最近 STUCK_WINDOW 秒内收到 >= STUCK_MIN_PLANS 次新全局路径
-#      （planner_frequency=2Hz 时 4s 最多 8 次，卡住时几乎每次重规划都发一条）；
-#   2) 相对"上次明显位移"的 map->base_link 平移 < STUCK_MAX_MOVE；
+#      （planner_frequency=2Hz 时 8s 最多 16 次，卡住时几乎每次重规划都发一条）；
+#   2) 相对"上次明显位移/明显转向"的平移 < STUCK_MAX_MOVE 且朝向变化 < STUCK_MAX_TURN；
 #   3) 距目标仍 > STUCK_FINAL_MARGIN，排除最后一段原地对朝向（那段车不动是正常的）。
-STUCK_WINDOW = 4.0
-STUCK_MIN_PLANS = 6
+#
+# 4s/6 次是误杀源头：从起点起步先原地转向 4s，planner 2Hz 正好发 8 条路径，
+# 平移始终 0，旧判据只看 (x, y) 不看 yaw，于是"正常起步转向"被判成卡滞并
+# 立刻取消目标，车就再也不动了。现在窗口放到 8s、条数提到 12，且把朝向变化
+# 也算作"有动作"（见 _wait_goal_outcome 里的 turned）。
+STUCK_WINDOW = 8.0
+STUCK_MIN_PLANS = 12
 STUCK_MAX_MOVE = 0.05
+# 原地转向超过该角度视为"在动"，重置卡滞基准（deg）
+STUCK_MAX_TURN = 8.0
 STUCK_FINAL_MARGIN = 0.35
 
-# 脱困候选：以实际停车位为基准，前/后/左/右各两档
-ESCAPE_DISTANCES = (0.22, 0.25)
+# 脱困候选：以实际停车位为基准，前/后/左/右各两档。
+# 必须明显大于 dwa 的 xy_goal_tolerance(0.20)，否则发 0.22m 的脱困目标时
+# DWA 认为"已在容差内"直接 SUCCEEDED，车只挪 2cm，_execute_escape 核对
+# moved >= ESCAPE_MIN_MOVE(0.10) 必然失败 —— 脱困 100% 失败并中止本段。
+# 取 0.35/0.45：比 0.20 + 0.10 还多留 5cm 余量，保证能真正挪出去。
+ESCAPE_DISTANCES = (0.35, 0.45)
 # 执行判据：TF 核对到的实际位移 >= 该值才算"脱困成功"（约等于 xy_goal_tolerance
 # 0.20 的一半——20cm 容差内短目标返回 SUCCEEDED 可能只走了几厘米）
 ESCAPE_MIN_MOVE = 0.10
@@ -153,6 +164,11 @@ ESCAPE_TIMEOUT = 12.0
 # 候选的路径长度上限系数：L > 2*直线 + 0.10 视为"明显绕远"直接排除
 ESCAPE_DETOUR_RATIO = 2.0
 ESCAPE_DETOUR_SLACK = 0.10
+# 试规划判 blocked 时仍让 move_base 试一次的超时上限。
+# 试规划（GlobalPlanner/make_plan）只用来"提前判掉必死"，但起点本身贴在
+# 膨胀区、或目标格压边但局部规划能绕过去时它也会报无解；直接 return False
+# 会让车纹丝不动。给一次机会，但不能白等满 goal_timeout(35s)。
+BLOCKED_TRY_TIMEOUT = 15.0
 # 车体轮廓（footprint 0.36x0.30 + padding 0.01）：用于候选点的代价采样。
 # 必须与 costmap_common_params.yaml 的 footprint/footprint_padding 同步：
 #   半长 0.18 + 0.01 = 0.19   半宽 0.15 + 0.01 = 0.16
@@ -176,19 +192,30 @@ DETECT_RETRY_TIMEOUT = 28.0
 DETECT_BUDGET = 55.0
 # 失败后"朝空旷侧慢挪"的候选距离：由 _execute_escape 执行，位移 >=
 # ESCAPE_MIN_MOVE(0.10m) 即取消，所以实际只挪 8~13cm。
-DETECT_NUDGE_DIST = 0.25
+# 必须 > xy_goal_tolerance(0.20) + ESCAPE_MIN_MOVE(0.10)，否则 DWA 会认为
+# 0.25m 的短目标"已在容差内"而立刻 SUCCEEDED，车原地不动就被判失败。
+DETECT_NUDGE_DIST = 0.35
 # 原地对准的最大耗时（闭环，收敛即退）。
 DETECT_ALIGN_TIMEOUT = 8.0
-# 代价地图分级。OccupancyGrid.data 是 int8，costmap 的 0~255 直接按位存：
-#   255(未知) -> -1    254(真实障碍) -> -2    253(内切禁行) -> -3
-# 同时兼容某些实现按正数给出 255/254/253 的情况。
-# 关键：膨胀层产生的 0~252 是"贴障代价"，不代表撞上；旧代码把 99 当致命，
-# 会把"车身平行于挡板、车壳仍有空隙"的候选误杀（现场 [脱困] 排除前向 99）。
-COST_INSCRIBED = (-3, 253)
-COST_LETHAL = (-2, 254)
+# 代价地图分级。
+# 重要：costmap_2d 的 Costmap2DPublisher 在发布 nav_msgs/OccupancyGrid 前会查
+# cost_translation_table_ 做一次有损映射（melodic-devel/costmap_2d_publisher.cpp）：
+#   0                    -> 0        自由
+#   1 ~ 252（膨胀/中间代价）-> 1 ~ 98   线性压缩：1 + 97*(i-1)/251
+#   253 INSCRIBED        -> 99       内切禁行（车身放不下）
+#   254 LETHAL           -> 100      真实障碍
+#   255 NO_INFORMATION   -> -1       未知
+# 所以订阅 "/move_base/global_costmap/costmap" 拿到的 data 里**永远不会有
+# -3/-2/253/254**，只有 99 / 100 / -1。旧代码只匹配 -3/-2，于是 99(内切) 和
+# 100(真实障碍) 全被判成 'ok'：_obstacle_clearance 永远找不到障碍、恒返回
+# 0.50m，慢挪/备选点会被选进实心墙里，车发完目标就卡死。
+# 保留 -3/-2/253/254 只为兼容非标准发布者（如自己写的 costmap 桥）。
+COST_INSCRIBED = (99, -3, 253)
+COST_LETHAL = (100, -2, 254)
 COST_UNKNOWN = (-1, 255)
-# 膨胀代价达到该值仅作为"余隙偏小"的提示，不参与拒绝
-COST_HIGH = 99
+# 膨胀代价达到该值仅作为"余隙偏小"的提示，不参与拒绝。
+# 发布值 1~98 对应内部 1~252，90 约等于内部 232（离障碍约 1 格），只用于日志。
+COST_HIGH = 90
 
 _COST_TEXT = {
     'inscribed': '压内切禁行区（车身放不下）',
@@ -610,7 +637,8 @@ class NavigationDemo(object):
     def _gcost(self, x, y):
         """全局代价地图上该格的代价；未就绪/出图返回 None。
 
-        0~49 可落脚，50~98 高代价，>=99 内切/致命（车身放不下），100 为未知。
+        发布值是 costmap 映射后的：0 自由，1~98 膨胀（越高越贴障），
+        99 内切禁行，100 真实障碍，-1 未知。详见文件顶部 COST_* 注释。
         """
         if self.gcost is None:
             return None
@@ -635,8 +663,17 @@ class NavigationDemo(object):
         return p
 
     @log_calls('debug')                 # 高频（重试/脱困每段都会调），压到 DEBUG
-    def _make_plan(self, start, goal, tolerance=0.0, east_axis=None):
+    def _make_plan(self, start, goal, tolerance=0.45, east_axis=None):
         """用"当前全局代价地图"试规划一段，返回 (state, info)。
+
+        注意 tolerance 的实际作用：nav_msgs/GetPlan 里虽然有这个字段，但
+        global_planner 的 makePlanService 只调 3 参 makePlan，从不读 req.tolerance；
+        而 4 参 makePlan 内部也没有任何容差搜索逻辑（melodic-devel/planner_core.cpp）。
+        换句话说 global_planner 的 default_tolerance 参数同样不起作用，目标格
+        一旦落在致命/内切格就是硬失败。这里仍按 yaml 传 0.45，一是换回 navfn
+        时能生效，二是避免"传 0 就等于要求精确落点"的误解。
+        真正的兜底在 _plan_mission_goal 的区域内换点，以及 goto_via 里
+        blocked 也放行给 move_base 试一次。
 
         state = 'ok'          有解，info 形如 '128 点 / 3.42m'
                 'blocked'     无解（plan.poses 为空），即 move_base 会说
@@ -695,9 +732,10 @@ class NavigationDemo(object):
         """全局代价地图无解时打印可定位的证据：起点/中点/终点的代价。
 
         截图只能看出"挡板附近有代价区"，真正决定成败的是失败那一刻
-        Global Costmap 上这三个点的值。判读要注意：膨胀层产生的 1~252 只是
-        "离障碍多近的罚分"，只有 253（内切禁行）/254（真实障碍）/255（未知）
-        才代表"这个格不能落脚"；把 99 当压障正是上一版脱困误杀的原因。
+        Global Costmap 上这三个点的值。判读要注意：发布出来的膨胀代价是
+        1~98（内部 1~252 压缩而来），只是"离障碍多近的罚分"；只有
+        99（内切禁行）/100（真实障碍）/-1（未知）才代表"这个格不能落脚"。
+        别把 90 多的膨胀值当成压障 —— 贴板平行行驶时车壳本来就在这一档。
         """
         if start is None:
             rospy.logwarn('[Navi] goals[%s] 无可用位姿，无法打印代价分布', index)
@@ -1183,6 +1221,10 @@ class NavigationDemo(object):
 
         retry_left = 1          # 每次 goto 最多脱困一次；重试仍卡滞就结束本段
         while True:
+            # 每段新目标开始前清空路径时间戳：plan_times 是全局的，上一段
+            # （尤其是上一次卡滞/脱困）留下的记录会落在 STUCK_WINDOW 里，
+            # 让本段刚起步就凑够 STUCK_MIN_PLANS 被误判卡滞。
+            self.plan_times.clear()
             goal.target_pose.header.stamp = rospy.Time.now()
             self.move_base.send_goal(
                 goal, self._done_cb, self._active_cb, self._feedback_cb)
@@ -1249,8 +1291,8 @@ class NavigationDemo(object):
         'stuck' / 'pose_lost' / 'west_drift' 返回前都已取消目标、等取消确认并发零速。
 
         卡滞判据（三条同时满足，见文件顶部常量）：
-          4s 窗口内新路径 >= 6 次（planner_frequency=2Hz 时最多 8 次）、
-          相对上次明显位移的平移 < 5cm、
+          8s 窗口内新路径 >= 12 次（planner_frequency=2Hz 时最多 16 次）、
+          相对上次明显位移/转向的平移 < 5cm 且朝向变化 < 8°、
           距目标 > 0.35m（最后一段只原地对朝向不算卡滞）。
         """
         deadline = rospy.get_time() + timeout
@@ -1263,10 +1305,13 @@ class NavigationDemo(object):
             if self.move_base.wait_for_result(rospy.Duration(min(remaining, 0.10))):
                 return 'done'
 
-            pose, _age, _src = self._current_pose(max_age=1.0)
+            # 1.0s -> 2.5s：global_costmap 0.02 分辨率、10Hz 更新，TF 链最旧一段
+            # 偶尔抖到 1s 出头是很常见的（CPU 抢占、雷达回调排队），旧值会把
+            # 一次抖动当成"定位丢失"直接取消目标，表现为刚发目标就停。
+            pose, _age, _src = self._current_pose(max_age=2.5)
             if pose is None:
                 self._cancel_and_confirm()
-                rospy.logerr('[Navi] map->base_link 超过 1s 未更新（定位过期），'
+                rospy.logerr('[Navi] map->base_link 超过 2.5s 未更新（定位过期），'
                              '已取消目标并停车：%s', target)
                 return 'pose_lost'
 
@@ -1281,12 +1326,16 @@ class NavigationDemo(object):
                     return 'west_drift'
 
             if base_pose is None:
-                base_pose = (pose[0], pose[1])
+                base_pose = (pose[0], pose[1], pose[2])
                 base_time = rospy.get_time()
                 continue
 
-            if hypot(pose[0] - base_pose[0], pose[1] - base_pose[1]) > STUCK_MAX_MOVE:
-                base_pose = (pose[0], pose[1])
+            # 平移或原地转向任一"明显"都算在动。起步时车先原地转向是常态，
+            # 那时平移恒为 0，只看 (x, y) 会把正常起步判成卡滞并取消目标。
+            moved = hypot(pose[0] - base_pose[0], pose[1] - base_pose[1])
+            turned = abs((pose[2] - base_pose[2] + 180.0) % 360.0 - 180.0)
+            if moved > STUCK_MAX_MOVE or turned > STUCK_MAX_TURN:
+                base_pose = (pose[0], pose[1], pose[2])
                 base_time = rospy.get_time()
                 continue
 
@@ -1476,9 +1525,9 @@ class NavigationDemo(object):
         return 'ok', clearance
 
     def _obstacle_clearance(self, x, y, window=0.50):
-        """该点到最近"真实障碍"格（254）的距离；窗口内没有则返回 window。
+        """该点到最近"真实障碍"格（发布值 100）的距离；窗口内没有则返回 window。
 
-        用真实障碍而不是膨胀代价：膨胀 0~252 只表示离障碍多近的罚分，
+        用真实障碍而不是膨胀代价：膨胀 1~98 只表示离障碍多近的罚分，
         贴板平行行驶时数值本来就高，不能当碰撞依据。
         """
         if self.gcost is None:
@@ -1706,10 +1755,15 @@ class NavigationDemo(object):
 
         if not self.enable_transit or index not in TRANSIT:
             if state == 'blocked':
-                # 没有中转配置又没有解：不发目标，避免白等 15s 的失败
-                rospy.logerr('[Navi] goals[%s] 全局代价地图无解且无中转配置，'
-                             '本轮跳过该点', index)
-                return False
+                # 试规划无解且无中转：仍然交给 move_base 试一次（超时压到
+                # BLOCKED_TRY_TIMEOUT）。试规划会把"起点贴膨胀边、局部能绕"
+                # 的情况也报成 blocked，直接 return False 就是"一开始就不动"。
+                rospy.logwarn('[Navi] goals[%s] 试规划无解且无中转配置，'
+                              '仍交给 move_base 试一次（上限 %.0fs）',
+                              index, BLOCKED_TRY_TIMEOUT)
+                return self.goto(target, timeout=min(self.goal_timeout,
+                                                     BLOCKED_TRY_TIMEOUT),
+                                 param_name='_goal_timeout')
             rospy.logwarn('[Navi] goals[%s] 试规划不可用（%s），直接发目标由 '
                           'move_base 尝试', index, info)
             return self.goto(target)
@@ -1725,10 +1779,15 @@ class NavigationDemo(object):
         else:
             chain = self._check_transit_chain(index, start, waypoints)
             if chain is None:
-                rospy.logerr('[Navi] goals[%s] 中转链未获得到目标的有效路径，'
-                             '不再发目标：先确认挡板位置/换通道入口，或用 '
-                             'route_check.py 复核中转点', index)
-                return False
+                # 中转链也断：别直接放弃，让 move_base 直连试一次短的
+                rospy.logwarn('[Navi] goals[%s] 中转链未获得到目标的有效路径，'
+                              '改由 move_base 直连试一次（上限 %.0fs）；'
+                              '不通再确认挡板位置/换通道入口，或用 '
+                              'route_check.py 复核中转点', index,
+                              BLOCKED_TRY_TIMEOUT)
+                return self.goto(target, timeout=min(self.goal_timeout,
+                                                     BLOCKED_TRY_TIMEOUT),
+                                 param_name='_goal_timeout')
             if len(chain) < len(waypoints):
                 rospy.logwarn('[Navi] goals[%s] 只走前 %d/%d 个中转点，'
                               '到点后重新判路', index, len(chain), len(waypoints))
