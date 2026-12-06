@@ -35,9 +35,8 @@ from openai import OpenAI
 from API_KEY import YI_KEY
 
 DEFAULT_PROMPT = (
-    '图中有一道数学题，答案是31，32，33，40，41，42，49，50，51中的一个阿拉伯数字。'
-    '请先完整解题，最后一行只输出这个答案数字（仅数字，无任何其他字符）；'
-    '若没有符合条件的数字，最后一行只输出“无”。'
+    '图中有一道简单数学题，答案必为 31,32,33,40,41,42,49,50,51 之一。'
+    '只输出最终答案的阿拉伯数字，不要输出解题步骤、单位或标点；若无题只输出"无"。'
 )
 
 VALID_RESULTS = ["31", "32", "33", "40", "41", "42", "49", "50", "51", "无"]
@@ -183,6 +182,14 @@ class VisionService(object):
                             {"type": "image_url", "image_url": {"url": image_url}},
                         ],
                     }],
+                    # 32 token 足够输出一个两位数字或"无"；旧 prompt 让模型
+                    # "先完整解题"，一段解题过程能吃掉 3~8 秒，网络稍抖就超时。
+                    max_tokens=32,
+                    # 关闭深度思考（火山方舟接入点若开了思考模式，这一项能把
+                    # 单次耗时从 7~8s 压到 2s 级；实测该接入点接受此参数，
+                    # 返回里 reasoning_content 消失、completion_tokens 从 25~29
+                    # 降到 2）。
+                    extra_body={"thinking": {"type": "disabled"}},
                     timeout=self.timeout,
                 )
                 raw = response.choices[0].message.content.strip()

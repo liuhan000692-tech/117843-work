@@ -17,7 +17,7 @@ Author:Zachary
   * 需要绕行的路段走 TRANSIT 表的中转点（goto_via），每段单独计时；出口段
     失败就取消目标、停车、记录位姿偏差并放弃该目标，不再改发远端目标。
   * goto_via() 判路优先用"实车全局代价地图"：调用
-    /move_base/GlobalPlanner/make_plan 试规划，plan.poses 为空即在发目标前
+    /move_base/NavfnROS/make_plan（或 /move_base/make_plan）试规划，plan.poses 为空即在发目标前
     判死（不再白等 move_base 15s 报 Failed to find a valid plan）。
     直连可解就跳过中转；直连无解再逐段验证中转链，只走可通的前缀。
     静态 /map 判据（TRANSIT_GATE / TRANSIT_CORRIDOR）只在 make_plan 服务
@@ -167,13 +167,13 @@ ESCAPE_TIMEOUT = 12.0
 ESCAPE_DETOUR_RATIO = 2.0
 ESCAPE_DETOUR_SLACK = 0.10
 # 试规划判 blocked 时仍让 move_base 试一次的超时上限。
-# 试规划（GlobalPlanner/make_plan）只用来"提前判掉必死"，但起点本身贴在
+# 试规划（NavfnROS/make_plan）只用来"提前判掉必死"，但起点本身贴在
 # 膨胀区、或目标格压边但局部规划能绕过去时它也会报无解；直接 return False
 # 会让车纹丝不动。给一次机会，但不能白等满 goal_timeout(35s)。
 BLOCKED_TRY_TIMEOUT = 15.0
 
 # ==================== 激光保护的开环短距脱困 ====================
-# 使用场景：车心擦进内切区（发布值 99）或势场回溯失败时，GlobalPlanner 会
+# 使用场景：车心擦进内切区（发布值 99）或势场回溯失败时，全局规划器会
 # 持续报 "Failed to get a plan from potential..."，一条路径都出不来。这时
 # 把脱困目标再交给 move_base 毫无意义（现场：每次等满 8.2s 后 PREEMPTED）。
 # 唯一出路是自己用极低速 + 每 50ms 查激光急停，把车挪出禁区，再清图交回去。
@@ -407,14 +407,19 @@ class NavigationDemo(object):
                          self._gcost_cb, queue_size=1)
 
         # 新全局路径时间戳：卡滞判据靠它区分"规划器在反复重算"与"车在正常走"。
-        # 名字由 base_global_planner=global_planner/GlobalPlanner 决定。
+        # 名字由 base_global_planner 决定：navfn/NavfnROS -> /move_base/NavfnROS/plan，
+        # global_planner/GlobalPlanner -> /move_base/GlobalPlanner/plan。
         self.plan_times = deque(maxlen=64)
         # 最近若干条全局路径是否为空。规划器算不出路时仍会 publish 一个
         # poses 为空的 Path，卡滞判据照样计入"有重算"，但此时把脱困目标再交给
         # move_base 只会白等（现场就是 8.2s × 多个候选的空转），要直接转激光脱困。
         self.plan_empty = deque(maxlen=8)
-        rospy.Subscriber('/move_base/GlobalPlanner/plan', Path,
-                         self._plan_cb, queue_size=5)
+        # 两个 planner 的 plan 话题都订阅：当前配置是 navfn/NavfnROS
+        # （/move_base/NavfnROS/plan），换成 global_planner 时自动走另一条。
+        # 同一时刻只有一条在真正发布，不会重复计数。
+        for plan_topic in ('/move_base/NavfnROS/plan',
+                           '/move_base/GlobalPlanner/plan'):
+            rospy.Subscriber(plan_topic, Path, self._plan_cb, queue_size=5)
 
         # 激光：脱困兜底要在 move_base 完全算不出路时自己低速挪出来，
         # 全靠这一帧数据做急停保护。与代价地图用的 /scan_filtered 同一话题。
@@ -447,14 +452,24 @@ class NavigationDemo(object):
         # 全局规划器的试规划服务：请求一次就用"当前全局代价地图"算一条路，
         # plan.poses 为空说明这张图上无解，可以在发目标前就判掉，
         # 不必等 move_base 自己失败（15s）或多等 _goal_timeout（加时也无效）。
+        # 按优先级探测：当前 base_global_planner 是 navfn/NavfnROS，
+        # 规划器自己的服务名是 /move_base/NavfnROS/make_plan；换回
+        # global_planner 时会落到最后一个候选，不必再改代码。
         self.plan_client = None
-        try:
-            rospy.wait_for_service('/move_base/GlobalPlanner/make_plan', timeout=5.0)
-            self.plan_client = rospy.ServiceProxy(
-                '/move_base/GlobalPlanner/make_plan', GetPlan)
-            rospy.loginfo('全局规划服务 /move_base/GlobalPlanner/make_plan 已连接')
-        except rospy.ROSException:
-            rospy.logwarn('全局规划服务 5s 内不可用：goto_via 回退到静态 /map 判据，'
+        self.plan_service = None
+        for name in ('/move_base/NavfnROS/make_plan',
+                     '/move_base/make_plan',
+                     '/move_base/GlobalPlanner/make_plan'):
+            try:
+                rospy.wait_for_service(name, timeout=3.0)
+            except rospy.ROSException:
+                continue
+            self.plan_client = rospy.ServiceProxy(name, GetPlan)
+            self.plan_service = name
+            rospy.loginfo('全局规划服务 %s 已连接', name)
+            break
+        if self.plan_client is None:
+            rospy.logwarn('全局规划服务 9s 内都不可用：goto_via 回退到静态 /map 判据，'
                           '此时代价地图里的临时挡板仍然看不见')
 
         rospy.loginfo('等待视觉检测服务 /fruit_detection 可用...')
@@ -1905,7 +1920,7 @@ class NavigationDemo(object):
         旧逻辑只查静态 /map：临时挡板不在图上 → 判"直连畅通" → 发目标后
         move_base 约 15s 报 Failed to find a valid plan（本轮 goals[11]、
         goals[13]、40、终点 都是这样，加 _goal_timeout 到 60s 也没用）。
-        现在先用 GlobalPlanner 的 make_plan 试规划（请求用的就是实车
+        现在先用全局规划器的 make_plan 试规划（请求用的就是实车
         Global Costmap），poses 为空就在发目标前判掉：
 
           * 直连可解            -> 直接 goto（跳过中转，省时间）
@@ -2116,9 +2131,14 @@ class NavigationDemo(object):
             err = (yaw_deg - pose[2] + 180.0) % 360.0 - 180.0
             if abs(err) <= tol_deg:
                 break
-            wz = 0.45 if err > 0 else -0.45
+            # 0.45 -> 0.60：现场 cmd wz=-0.39 时轮速只有 -0.09（麦轮反转侧
+            # 顶不住静摩擦），给到 -0.85 才能跟到 -0.74。原地对准留在 0.45
+            # 等于一直在死区里打滑，所以整体抬到 0.60。
+            wz = 0.60 if err > 0 else -0.60
             if abs(err) < 12.0:
-                wz *= 0.4          # 最后 12° 降速，避免冲过目标来回摆
+                # 最后 12° 降速系数 0.4 -> 0.7（0.60x0.7 = 0.42 rad/s）：
+                # 按 0.4 会掉到 0.24，又回到死区，收尾阶段反而更慢更抖。
+                wz *= 0.7
             msg.angular.z = wz
             self.pub.publish(msg)
             rospy.sleep(0.05)

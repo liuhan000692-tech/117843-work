@@ -40,3 +40,21 @@ GlobalPlanner:                                  # Also see: http://wiki.ros.org/
   neutral_cost: 50                              # default 50
   cost_factor: 3.0                              # Factor to multiply each cost from costmap by, default 3.0
   publish_potential: true                       # Publish Potential Costmap (this is not like the navfn pointcloud2 potential), default true
+
+# ---------------- NavfnROS（当前 base_global_planner）----------------
+# 只有切到 navfn/NavfnROS 后本段才生效；上面 GlobalPlanner: 段在切回
+# global_planner 时用。两段可以共存，move_base 只会读当前规划器的命名空间。
+#
+# 与 GlobalPlanner 的关键差别：NavfnROS::makePlan 会
+#   1) clearRobotCell(start)：先把起点格在代价地图副本里清成 FREE_SPACE，
+#      所以"起步瞬间车心压在膨胀/内切边"不会导致整条路径算不出来；
+#   2) 算出势场后，在 goal 周围 default_tolerance 半径内按分辨率逐点搜索
+#      potential < POT_HIGH 的最近合法落点，再从它回溯路径。
+#      这就是"检测点被临时挡板压住也能规划过去"的来源，default_tolerance
+#      在这里是真生效的（GlobalPlanner 的 4 参 makePlan 里 tolerance 形参
+#      并未被使用）。
+NavfnROS:
+  allow_unknown: true
+  # 0.35：挡板（约 0.2m 宽）+ 膨胀 0.18 合计约 0.28m，0.35 能在挡板外
+  # 找到最近合法落点；再大容易把车拉到离检测点太远处停车。
+  default_tolerance: 0.35

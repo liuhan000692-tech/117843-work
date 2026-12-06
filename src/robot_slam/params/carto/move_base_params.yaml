@@ -15,7 +15,16 @@ oscillation_distance: 0.2
 
 base_local_planner: "dwa_local_planner/DWAPlannerROS"
 
-base_global_planner: "global_planner/GlobalPlanner"
+# global_planner/GlobalPlanner -> navfn/NavfnROS：
+# 现场全程刷屏 "Failed to get a plan from potential when a legal potential
+# was found. This shouldn't happen."，终点也反复 8.2s 超时取消。
+# 两者虽然同源，但 NavfnROS 在 makePlan 里会
+#   1) clearRobotCell(start) 先把起点格清成自由；
+#   2) 在 goal 的 default_tolerance 半径内按分辨率搜索"势场可达且最近"的
+#      替代落点（getPointPotential < POT_HIGH），再从该点回溯路径。
+# GlobalPlanner 的 4 参 makePlan 里 tolerance 形参没有被真正使用（见
+# global_planner_params.yaml 里的说明），目标格一旦压边就是硬失败。
+base_global_planner: "navfn/NavfnROS"
 
 # ---- 恢复行为 ----
 recovery_behavior_enabled: true
