@@ -2196,8 +2196,14 @@ def main():
               min_turn_clearance=navi.min_turn_clearance,
               xy_tol=navi.xy_tol, yaw_tol=navi.yaw_tol)
     if navi.template1_east_route and navi.grid_transform is None:
-        rospy.logfatal('[模板1] 格网标定无效，未启动语音任务。请核对 _grid_origin 和 _grid_heading')
-        return
+        # 原来是 logfatal + return：格网标定缺失/格式错时整个程序直接不启动，
+        # 连语音唤醒都不监听，等于 0 分。改成关掉东向路线继续跑完整流程：
+        # 所有依赖 template1_east_route 的分支（第 11 点东向出口、_run_mission
+        # 的模板1流程）都在这个 flag 下，置 False 就退回普通路线。
+        rospy.logerr('[模板1] 格网标定无效（_grid_origin/_grid_heading 缺失或格式错），'
+                     '已关闭东向路线继续运行；请核对 '
+                     '_grid_origin:="x,y" 与 _grid_heading:=度')
+        navi.template1_east_route = False
     rospy.loginfo('[启动] 主控 %s，模板1东向路线=%s', os.path.abspath(__file__),
                   '启用' if navi.template1_east_route else '关闭')
     rospy.Subscriber('/start_mission', String, navi.start_mission_callback)
