@@ -323,7 +323,7 @@ TIMEOUT_ETA_SPEED = 0.105
 
 # 到点容差的回退值（参数服务器读不到时使用），与 dwa_local_planner_params.yaml 一致
 DEFAULT_XY_TOL = 0.20
-DEFAULT_YAW_TOL = 0.12
+DEFAULT_YAW_TOL = 0.22
 
 TRANSIT_GATE = {
     11: [(0.95, 2.28), (1.20, 2.30), (1.50, 2.30)],
@@ -1291,15 +1291,31 @@ class NavigationDemo(object):
 
     # ------------------- 导航到目标点 -------------------
     @log_calls()
-    def goto(self, p, timeout=None, param_name='_goal_timeout', east_departure=None):
+    def goto(self, p, timeout=None, param_name='_goal_timeout', east_departure=None,
+             ignore_yaw=False, arrive_dist=0.18):
         """导航到 [x, y, yaw]；成功返回 True，超时/失败/取消返回 False。
 
         param_name 只用于超时建议文案：直连段由 _goal_timeout 控制，
         中转/起步段由 _transit_timeout 控制，推荐错参数改了也不生效。
+
+        ignore_yaw=True（终点、黄色任务点用）：
+          1) 发目标前把目标朝向改成"当前位姿指向目标"的连线方向。否则
+             move_base 会先开到点、再原地转 180° 对朝向，而终点前那段
+             通道很窄，转圈最容易用车角扫到围栏。
+          2) 一进入 arrive_dist 圈就立刻取消目标、停车并返回 True。
+             配合 dwa 的 latch_xy_goal_tolerance: true，不会出现
+             "朝向转到一半又倒出去重新进圈"的反复。
         """
         timeout = self.goal_timeout if timeout is None else timeout
-        rospy.loginfo('[Navi] 前往目标点: %s（超时 %.0fs，参数 %s）',
-                      p, timeout, param_name)
+        p = list(p)
+        if ignore_yaw:
+            pose0, _age0, _src0 = self._current_pose(max_age=2.5)
+            if pose0 is not None and hypot(p[0] - pose0[0], p[1] - pose0[1]) > 0.15:
+                p[2] = degrees(atan2(p[1] - pose0[1], p[0] - pose0[0]))
+                rospy.loginfo('[Navi] 免对朝向：目标 yaw 改为朝目标方向 %.0f°',
+                              p[2])
+        rospy.loginfo('[Navi] 前往目标点: %s（超时 %.0fs，参数 %s，ignore_yaw=%s）',
+                      p, timeout, param_name, ignore_yaw)
         goal = MoveBaseGoal()
         goal.target_pose.header.frame_id = 'map'
         goal.target_pose.header.stamp = rospy.Time.now()
@@ -1321,8 +1337,15 @@ class NavigationDemo(object):
             goal.target_pose.header.stamp = rospy.Time.now()
             self.move_base.send_goal(
                 goal, self._done_cb, self._active_cb, self._feedback_cb)
-            outcome = self._wait_goal_outcome(timeout, p, east_departure)
+            outcome = self._wait_goal_outcome(
+                timeout, p, east_departure,
+                ignore_yaw=ignore_yaw, arrive_dist=arrive_dist)
 
+            if outcome == 'arrived':
+                rospy.loginfo('[Navi] 已进入目标位置圈（免对朝向，%.2fm）：%s',
+                              arrive_dist, p)
+                self._log_arrival(p)
+                return True
             if outcome == 'done':
                 break
             if outcome == 'stuck':
@@ -1386,11 +1409,16 @@ class NavigationDemo(object):
         # 目标已带朝向，move_base 会自己收敛；此处不再额外补转
         return True
 
-    def _wait_goal_outcome(self, timeout, target, east_departure=None):
+    def _wait_goal_outcome(self, timeout, target, east_departure=None,
+                           ignore_yaw=False, arrive_dist=0.18):
         """轮询等待 move_base 结果，同时做定位过期、东偏与卡滞检测。
 
-        返回 'done' | 'timeout' | 'stuck' | 'pose_lost' | 'west_drift'。
-        'stuck' / 'pose_lost' / 'west_drift' 返回前都已取消目标、等取消确认并发零速。
+        返回 'done' | 'arrived' | 'timeout' | 'stuck' | 'pose_lost' | 'west_drift'。
+        'arrived' 是 ignore_yaw=True 时"进入 arrive_dist 圈"的提前结束：
+        不等 move_base 把朝向也转到位，直接取消目标停车（这一步在终点前
+        能省下十几秒，也避免窄通道里原地转圈擦围栏）。
+        'stuck' / 'pose_lost' / 'west_drift' / 'arrived' 返回前都已取消目标、
+        等取消确认并发零速。
 
         卡滞判据（三条同时满足，见文件顶部常量）：
           8s 窗口内新路径 >= 12 次（planner_frequency=2Hz 时最多 16 次）、
@@ -1416,6 +1444,15 @@ class NavigationDemo(object):
                 rospy.logerr('[Navi] map->base_link 超过 2.5s 未更新（定位过期），'
                              '已取消目标并停车：%s', target)
                 return 'pose_lost'
+
+            # 免对朝向模式：进入位置圈就收工，不等朝向收敛。
+            if ignore_yaw and hypot(pose[0] - target[0],
+                                    pose[1] - target[1]) <= arrive_dist:
+                self._cancel_and_confirm()
+                rospy.loginfo('[Navi] 距目标 %.2fm <= %.2fm，免对朝向直接停车',
+                              hypot(pose[0] - target[0], pose[1] - target[1]),
+                              arrive_dist)
+                return 'arrived'
 
             if east_departure is not None:
                 s, axis = east_departure
@@ -1914,8 +1951,11 @@ class NavigationDemo(object):
         return True
 
     @log_calls()
-    def goto_via(self, index):
+    def goto_via(self, index, ignore_yaw=False, arrive_dist=0.18):
         """优先按"当前全局代价地图"判路，再决定直连还是走中转。
+
+        ignore_yaw / arrive_dist 只透传给"去最终目标"的那一次 goto（终点、
+        黄色任务点用），中转点仍按原朝向走，避免中途停位漂移。
 
         旧逻辑只查静态 /map：临时挡板不在图上 → 判"直连畅通" → 发目标后
         move_base 约 15s 报 Failed to find a valid plan（本轮 goals[11]、
@@ -1943,7 +1983,8 @@ class NavigationDemo(object):
             if state == 'ok':
                 rospy.loginfo('[Navi] goals[%s] 全局代价地图直连可解（%s，起点 %s）'
                               '→ 跳过中转点', index, info, src)
-                return self.goto(target)
+                return self.goto(target, ignore_yaw=ignore_yaw,
+                                 arrive_dist=arrive_dist)
             if state == 'blocked':
                 rospy.logwarn('[Navi] goals[%s] 全局代价地图直连无解（%s），'
                               '起点 %s → 目标 (%.2f, %.2f, %.0f°)',
@@ -1960,16 +2001,19 @@ class NavigationDemo(object):
                               index, BLOCKED_TRY_TIMEOUT)
                 return self.goto(target, timeout=min(self.goal_timeout,
                                                      BLOCKED_TRY_TIMEOUT),
-                                 param_name='_goal_timeout')
+                                 param_name='_goal_timeout',
+                                 ignore_yaw=ignore_yaw, arrive_dist=arrive_dist)
             rospy.logwarn('[Navi] goals[%s] 试规划不可用（%s），直接发目标由 '
                           'move_base 尝试', index, info)
-            return self.goto(target)
+            return self.goto(target, ignore_yaw=ignore_yaw,
+                             arrive_dist=arrive_dist)
 
         waypoints = TRANSIT[index]
         if state == 'unavailable':
             # 服务不可用：退回旧的静态 /map 判据（临时挡板看不见，只能粗判）
             if not self._transit_needed(index):
-                return self.goto(target)
+                return self.goto(target, ignore_yaw=ignore_yaw,
+                             arrive_dist=arrive_dist)
             chain = waypoints
             rospy.logwarn('[Navi] goals[%s] 回退静态判据走中转（%d 段），'
                           '注意静态图看不到临时挡板', index, len(chain))
@@ -1984,7 +2028,8 @@ class NavigationDemo(object):
                               BLOCKED_TRY_TIMEOUT)
                 return self.goto(target, timeout=min(self.goal_timeout,
                                                      BLOCKED_TRY_TIMEOUT),
-                                 param_name='_goal_timeout')
+                                 param_name='_goal_timeout',
+                                 ignore_yaw=ignore_yaw, arrive_dist=arrive_dist)
             if len(chain) < len(waypoints):
                 rospy.logwarn('[Navi] goals[%s] 只走前 %d/%d 个中转点，'
                               '到点后重新判路', index, len(chain), len(waypoints))
@@ -2014,7 +2059,7 @@ class NavigationDemo(object):
                 if state == 'blocked':
                     rospy.logwarn('[检测区] goals[%d] 中转后无可达落点：%s', index, info)
                     return False
-        return self.goto(target)
+        return self.goto(target, ignore_yaw=ignore_yaw, arrive_dist=arrive_dist)
 
     def cancel(self):
         self.move_base.cancel_all_goals()
@@ -2271,7 +2316,9 @@ class NavigationDemo(object):
             if goal_index is None:
                 rospy.logwarn('任务编号 %s 无效，跳过', task_id)
                 continue
-            if not self.goto_via(goal_index):
+            # 黄色任务点也只要求"车停进 38x32cm 的框"，不要求朝向：
+            # 用 0.12m 的到达圈确保车身主体落在框内，同时省掉到点后原地转圈。
+            if not self.goto_via(goal_index, ignore_yaw=True, arrive_dist=0.12):
                 rospy.logwarn('前往任务点 %d 号失败，跳过', task_id)
                 continue
             arrived += 1
@@ -2330,18 +2377,25 @@ class NavigationDemo(object):
         else:
             self.go_to_task_positions()
 
-        if not self.goto_via(15):
+        # 终点免对朝向：直接开进 0.18m 圈就停，不再"到点再转一圈对 180°"。
+        # 终点前那段通道很窄，转圈最容易用车角扫到围栏（触碰即终止）。
+        if not self.goto_via(15, ignore_yaw=True, arrive_dist=0.18):
             # 终点也死磕一次：清图 + 朝空旷侧慢挪后重发，不行才认输
             rospy.logwarn('第一次前往终点失败，清图 + 慢挪后重试一次')
             self._clear_costmaps('终点重试')
             self._nudge_to_free_side()
-            if not self.goto_via(15):
+            if not self.goto_via(15, ignore_yaw=True, arrive_dist=0.18):
                 rospy.logerr('两次前往终点均失败，停止任务')
                 self.tts_client('前往终点失败')
                 self.stop_base()
                 return
 
-        self.end1827()
+        # 原来这里调 end1827()：_drive_for(0.7, vy=-0.379) 横移 +
+        # _drive_for(1.2, vx=0.45) 前进，是依赖"车头朝 180°"的开环动作。
+        # 现在已经免对朝向进圈停车，朝向是随机的，再开环横移/前进就是
+        # 闭着眼撞围栏，且赛制触碰围挡即终止。改成直接停稳播报。
+        self.stop_base()
+        rospy.loginfo('[终点] 已进入终点位置圈，停车等待（不再执行开环 end1827）')
         self.tts_client('已到达终点')
 
     def start_mission_callback(self, msg):

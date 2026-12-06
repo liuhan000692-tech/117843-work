@@ -14,13 +14,13 @@ DWAPlannerROS:
   # 改这里后必须重启 navigation.launch 才生效，并先用
   #   rosparam get /move_base/DWAPlannerROS/max_vel_x
   # 核对实车生效值（车上日志可能带了仓库版没有的诊断改动）。
-  # 0.10 -> 0.15（1.5×）-> 0.30（再翻一倍）：3 分钟总限时，直行段必须抢时间。
+  # 0.10 -> 0.15 -> 0.30 -> 0.36（+20%，上限 0.38）：3 分钟总限时，直行段抢时间。
   # 与 max_vel_trans / min_vel_x / max_vel_theta 同批翻倍，acc_lim_x 同步抬到
   # 4.0，否则加速段会被加速度限死、实测速度上不去。
   # 风险：停车距离按 v²/(2a) 约 0.30²/(2×4.0) = 1.1cm（DWA 预测期内还会减速），
   # 但转弯甩出量与 DWA 预测前视(0.30×sim_time=0.45m)都变大了。若现场擦碰围挡，
   # 优先把本行降回 0.22，其它项不动。
-  max_vel_x: 0.30
+  max_vel_x: 0.36
   # 允许低速倒车：窄处/贴障时多一个脱困选择（只前进 + 只能原地转时，
   # 一旦车头方向被挡就只剩 rotate_recovery）。
   # 底盘能接收负 linear.x；务必先做可撤销对照：
@@ -28,6 +28,7 @@ DWAPlannerROS:
   # 空旷处发"车后方 0.35m、朝向不变"，确认 cmd.vx / wheel.vx / 实车三者都后退，
   # 再把本行写成 -0.08。停用只需把这里改回 0.0。
   # 绝对值需 > min_vel_trans(0.05)，否则样本会被放大到 min_vel_trans。
+  # 注意：-0.24 这一档按现场要求**保持不动**（倒车速度不变），不要再改。
   min_vel_x: -0.24
 
   # 横移：完全禁用。
@@ -36,8 +37,8 @@ DWAPlannerROS:
   max_vel_y: 0.0
   min_vel_y: 0.0
 
-  # 平移速度窗口（必须与 max_vel_x 同步，否则窗口上限不生效）：0.10 -> 0.15 -> 0.30
-  max_vel_trans: 0.30
+  # 平移速度窗口（必须与 max_vel_x 同步，否则窗口上限不生效）：0.10 -> 0.15 -> 0.30 -> 0.36
+  max_vel_trans: 0.36
   # 原 0.2 太高：终点前无法低速微调，也过滤掉慢速直行样本
   # 下限保持 0.075**不跟着翻倍**：它是"最小可采样速度"，翻倍会让终点前的
   # 低速微调样本被抽稀，反而更容易在目标附近来回搓。
@@ -72,9 +73,13 @@ DWAPlannerROS:
   # 0.57°，表现为"早就到了、只在原地摆头"直到超时；0.06 rad(3.44°) 修过一版。
   # 0.06 -> 0.12(6.9°)：检测点拍照完全够用（相机 FOV 远大于 7°），
   # 留出 AMCL 抖动余量，避免最后几度反复摆头吃满超时。
-  # 该参数影响所有目标点，任务点入框若实测接受不了再回到 0.06。
-  yaw_goal_tolerance: 0.12
-  latch_xy_goal_tolerance: false
+  # 0.12(6.9°) -> 0.22(12.6°)：12.6° 对「正对线索牌拍照」完全够用
+  # （相机 FOV 远大于此），换来的是末尾不再磨蹭着对朝向、少花十几秒。
+  # 该参数影响所有目标点，任务点入框若实测接受不了再回到 0.12 -> 0.06。
+  yaw_goal_tolerance: 0.22
+  # false -> true：进入 xy 容差后锁定位置，只原地调朝向。
+  # 避免窄通道里「转到一半偏出容差 → 倒回重进圈 → 再转」的反复摆动。
+  latch_xy_goal_tolerance: true
 
 # Forward Simulation Parameters
   sim_time: 2.0
@@ -105,10 +110,10 @@ DWAPlannerROS:
   occdist_scale: 0.06
   forward_point_distance: 0.325
   stop_time_buffer: 0.2
-  # 注意：max_vel_x=0.15 仍低于 scaling_speed(0.375)，速度缩放在全程基本不生效
-  # （等同于不减速通过终点）。0.25 -> 0.375 与整体 1.5× 同步；
-  # 若终点前冲过头，把它降到 0.12（必须低于 max_vel_x 才会触发缩放）。
-  scaling_speed: 0.375
+  # 注意：max_vel_x=0.36 高于 scaling_speed(0.25)，速度缩放在接近目标时会生效
+  # （0.375 -> 0.25：更早开始降速，终点前不会一头冲过头）。
+  # 必须低于 max_vel_x 才会触发缩放；若终点前仍然冲过头，继续降到 0.20。
+  scaling_speed: 0.25
   max_scaling_factor: 0.2
 
 # Oscillation Prevention Parameters
