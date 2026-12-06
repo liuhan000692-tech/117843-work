@@ -225,7 +225,10 @@ LASER_ESCAPE_DIST = 0.10        # 目标位移 m
 LASER_ESCAPE_TIMEOUT = 3.0      # 单次上限 s
 LASER_STOP_FRONT = 0.30         # 直行/后退的急停距离
 LASER_STOP_SIDE = 0.22          # 横移的急停距离（车半宽 0.15，留 7cm 余量）
-LASER_FRONT_MIN = 0.45         # 允许直行的最低前方余隙
+# 方向优先级：前 → 后 → 右 → 左。后方用 LASER_FRONT_MIN(0.45) 这个更严的门槛，
+# 因为后退是"沿来路退出"，必须确认后面确实空；横移门槛低一些，但排在后退之后，
+# 避免车头顶墙时靠左右横移来回摇摆（见 _laser_escape 的说明）。
+LASER_FRONT_MIN = 0.45         # 允许直行/后退的最低前后余隙
 LASER_SIDE_MIN = 0.32          # 允许横移的最低侧向余隙
 # 车体轮廓（实测 footprint 0.35x0.30 + padding 0.015）：用于候选点的代价采样。
 # 必须与 costmap_common_params.yaml 的 footprint/footprint_padding 同步：
@@ -1563,10 +1566,19 @@ class NavigationDemo(object):
 
         只在 move_base 已经算不出路径、且目标已取消时调用。方向按激光选：
           1) 正前方 >= 0.45m      -> 直行 0.10 m/s
-          2) 某侧 >= 0.32m 且更宽 -> 横移 0.08 m/s（麦轮）
-          3) 正后方 >= 0.45m      -> 后退 0.10 m/s
+          2) 正后方 >= 0.45m      -> 后退 0.10 m/s（原路退出，优先于横移）
+          3) 某侧 >= 0.32m 且更宽 -> 横移 0.08 m/s（麦轮）
           4) 都不满足             -> 不动，返回 False（宁可不动也不撞）
         每 50ms 查一次激光，对应方向低于急停阈值立刻停；位移或超时即结束。
+
+        后方为什么要提到横移前面（2.0 版本是 前→右→左→后）：
+          现场日志出现过 scan(f=0.19 l=0.25 r=0.77) 的典型姿态——车头顶墙、
+          右侧宽敞，于是每次脱困都选右移 10cm；右移后右侧变窄、左侧变宽，
+          下一次又翻过去选左移，来回摇摆始终出不去。
+          车头顶墙时的正确动作是"沿原路退出"：后方通常就是刚才开进来的
+          空地，退 10cm 就能把车头从墙前拉开，让 DWA 重新有前向轨迹可选。
+          后方 0.45m 的门槛比横移的 0.32m 更严，等于"只有确认后面确实空
+          才后退"，不会为了脱困往未知区域倒。
 
         返回是否真的挪出了 >= 一半目标位移。
         """
@@ -1579,12 +1591,12 @@ class NavigationDemo(object):
 
         if front >= LASER_FRONT_MIN:
             vx, vy, zone, guard = LASER_ESCAPE_V, 0.0, 'front', LASER_STOP_FRONT
+        elif back >= LASER_FRONT_MIN:
+            vx, vy, zone, guard = -LASER_ESCAPE_V, 0.0, 'back', LASER_STOP_FRONT
         elif right >= LASER_SIDE_MIN and right >= left:
             vx, vy, zone, guard = 0.0, -LASER_ESCAPE_VY, 'right', LASER_STOP_SIDE
         elif left >= LASER_SIDE_MIN:
             vx, vy, zone, guard = 0.0, LASER_ESCAPE_VY, 'left', LASER_STOP_SIDE
-        elif back >= LASER_FRONT_MIN:
-            vx, vy, zone, guard = -LASER_ESCAPE_V, 0.0, 'back', LASER_STOP_FRONT
         else:
             rospy.logwarn('[激光脱困] %s：前 %.2f/左 %.2f/右 %.2f/后 %.2f 都不够，'
                           '四周无处可挪，保持静止', tag, front, left, right, back)
