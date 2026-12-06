@@ -135,16 +135,24 @@ def parse_result(result_str):
 
 class VisionService(object):
     def __init__(self):
+        # max_retries=0 是必须的：openai SDK 默认 max_retries=2，即一次
+        # "8s 超时"会被它自己放大成 3 次尝试 ≈ 24s（现场实测总耗时 25.6s，
+        # 日志里只看到"第1/1次"是我们的循环，SDK 内部的两次重试不打印）。
+        # 关掉 SDK 重试后，"超时预算"才等于 request_timeout，不会偷偷翻三倍。
         self.client = OpenAI(
             api_key=YI_KEY,
+            max_retries=0,
+            timeout=12.0,
             base_url=rospy.get_param(
                 "~base_url", "https://ark.cn-beijing.volces.com/api/v3"))
         self.model = rospy.get_param("~model", "ep-20260928175842-z62b4")
         self.prompt = rospy.get_param("~prompt", DEFAULT_PROMPT)
-        # 单次 HTTP 超时：30 -> 8s。整轮"等待新帧 + 上传 + 推理"必须收在
-        # 10s 以内，否则裁判端 20 秒无动作会判停。
-        self.timeout = rospy.get_param("~request_timeout", 8.0)
-        # 2 -> 1：重试一次就让最坏耗时翻倍（2x8=16s）直接踩线。
+        # 单次 HTTP 超时：30 -> 8 -> 12s。实测同一张 640x480 图，快的时候
+        # 1.6~3.1s，慢的时候 7.8s（云端排队/冷启动），8s 预算会随机踩线。
+        # 12s + capture_timeout 3s = 最坏 15s，仍在裁判端"20 秒无动作判停"
+        # 红线的安全范围内，比"8s 随机失败丢一个检测点"划算。
+        self.timeout = rospy.get_param("~request_timeout", 12.0)
+        # 2 -> 1：重试一次就让最坏耗时翻倍（2x10=20s）直接踩线。
         # 宁可返回"无"，由 LZR_run 继续往下跑，也不要卡住整车。
         self.api_retry = rospy.get_param("~api_retry", 1)
         self.capture_timeout = rospy.get_param("~capture_timeout", 3.0)
@@ -183,8 +191,16 @@ class VisionService(object):
                 return KIND_OK, result
             except Exception as exc:  # 网络/鉴权/超时
                 last_error = str(exc)
-                rospy.logerr("调用大模型失败(第%d/%d次): %s",
-                             attempt, self.api_retry, last_error)
+                name = type(exc).__name__
+                if 'Timeout' in name:
+                    rospy.logerr("调用大模型失败(第%d/%d次): %s —— 单次预算 %.1fs "
+                                 "已用尽（实测正常 1.6~3.1s，超时一般是现场 WiFi "
+                                 "抖动或图片上传被占带宽）。SDK 内部重试已关闭，"
+                                 "本次耗时不会翻倍",
+                                 attempt, self.api_retry, last_error, self.timeout)
+                else:
+                    rospy.logerr("调用大模型失败(第%d/%d次): %s（%s）",
+                                 attempt, self.api_retry, last_error, name)
                 if attempt < self.api_retry:
                     rospy.sleep(1.0)
         return KIND_API_ERROR, last_error
