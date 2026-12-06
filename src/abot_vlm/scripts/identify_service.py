@@ -103,16 +103,16 @@ def imgmsg_to_cv2(img_msg):
 # 所以压到 640 宽 + Q70（体积 1/4，实测 8s 内返回）。
 #
 # 现在模型偶发返回"无"（能看到图但认不出内容），先把画质加回去：
-#   JPEG_QUALITY 70 -> 90：只影响压缩损失，体积 29KB -> 约 55~65KB，
-#     推理耗时 +0.5~1s，仍在 request_timeout(12s) 与 20s 红线之内。
-#   MAX_IMAGE_WIDTH 640 -> 1280：**注意这一项当前不会改变上传图**——
-#     encode_jpeg_base64 只在 width > max_width 时才缩放，而 usb_cam 现在
-#     发布的就是 640x480（track_tag/launch/usb_cam_with_calibration.launch），
-#     640 不大于 1280，等于原样上传。它只是把"上限"放开，等相机分辨率
-#     提到 1280x720 后才真正生效（改相机分辨率会同时影响
-#     track_tag/camera_calibration.yaml 的 640x480 内参，需重新标定）。
-#     想真提分辨率：usb_cam 的 image_width/height 改 1280/720，
-#     且 pixel_format 必须 yuyv -> mjpeg（yuyv 1280x720@30 超出 USB2 带宽）。
+#   JPEG_QUALITY 70 -> 90：只影响压缩损失，64 万像素下约 55~65KB -> 150~250KB。
+#   MAX_IMAGE_WIDTH 640 -> 1280：必须与相机分辨率同步改。
+#     encode_jpeg_base64 只在 width > max_width 时才缩放：相机出 1280x720、
+#     这里也写 1280，等于原样上传（不缩放）；此处若仍写 640，720p 会被
+#     INTER_AREA 缩回 640 宽，等于白改相机。
+#     相机侧见 track_tag/launch/usb_cam_with_calibration.launch
+#     （1280x720 + pixel_format=mjpeg，yuyv 在 USB2 上带不动）。
+#   代价：单次上传体积约 5~8 倍，实测 2~3s -> 4~6s。
+#   若日志出现"识别总耗时 > 10s"或"单次预算 12.0s 已用尽"，
+#   按 先降 quality(80) -> 再降 max_image_width(960) -> 最后才抬 timeout 的顺序调。
 MAX_IMAGE_WIDTH = 1280
 JPEG_QUALITY = 90
 
@@ -170,10 +170,10 @@ class VisionService(object):
         # 宁可返回"无"，由 LZR_run 继续往下跑，也不要卡住整车。
         self.api_retry = rospy.get_param("~api_retry", 1)
         self.capture_timeout = rospy.get_param("~capture_timeout", 3.0)
-        # 上传前的降采样/压缩档位。默认已放到 1280/Q90；
+        # 上传前的降采样/压缩档位。默认已放到 1280/Q90（相机侧同步 1280x720）。
         # 若识别耗时顶到 10s 以上（handle() 里会告警），先降 ~jpeg_quality:=80。
-        # 注意 max_image_width 只在"源图宽度 > 该值"时才起作用，
-        # 相机仍出 640x480 时改它没有任何效果（见文件顶部 MAX_IMAGE_WIDTH 注释）。
+        # 注意 max_image_width 只在"源图宽度 > 该值"时才起作用：
+        # 相机已经 1280 宽时改成 640 才会真的缩图，改成 1280 等于不缩放。
         self.max_image_width = int(rospy.get_param("~max_image_width",
                                                    MAX_IMAGE_WIDTH))
         self.jpeg_quality = int(rospy.get_param("~jpeg_quality", JPEG_QUALITY))
