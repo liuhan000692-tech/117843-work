@@ -159,7 +159,7 @@ TEMPLATE1_MAX_WEST_DRIFT = 0.08
 # 4s/6 次是误杀源头：从起点起步先原地转向 4s，planner 2Hz 正好发 8 条路径，
 # 平移始终 0，旧判据只看 (x, y) 不看 yaw，于是"正常起步转向"被判成卡滞并
 # 立刻取消目标，车就再也不动了。现在把朝向变化也算作"有动作"（见
-# _wait_goal_outcome 里的 turned），窗口 8s -> 6s。
+# _wait_goal_outcome 里的 turned），窗口 8s -> 6s -> 5s。
 #
 # 注意 STUCK_MIN_PLANS 实际上已经不起筛选作用：现场日志出现过
 # "8.0s 内 64 次新路径"，而 plan_times 是 deque(maxlen=64)，
@@ -168,7 +168,7 @@ TEMPLATE1_MAX_WEST_DRIFT = 0.08
 # 远超 12。真正的闸门是"STUCK_WINDOW 内平移 < STUCK_MAX_MOVE 且转向
 # < STUCK_MAX_TURN"，条数只作为"规划器仍在工作"的健全性检查。
 # 所以调小 STUCK_MIN_PLANS 没有任何加速效果，别再改它。
-STUCK_WINDOW = 6.0
+STUCK_WINDOW = 5.0
 STUCK_MIN_PLANS = 12
 STUCK_MAX_MOVE = 0.05
 # 原地转向超过该角度视为"在动"，重置卡滞基准（deg）
@@ -179,12 +179,13 @@ STUCK_FINAL_MARGIN = 0.35
 # 必须明显大于 dwa 的 xy_goal_tolerance(0.20)，否则发 0.22m 的脱困目标时
 # DWA 认为"已在容差内"直接 SUCCEEDED，车只挪 2cm，_execute_escape 核对
 # moved >= ESCAPE_MIN_MOVE(0.10) 必然失败 —— 脱困 100% 失败并中止本段。
-# 取 0.35/0.45/0.60：0.35 是"刚出膨胀带"的最小值，0.60 用于退过一次
-# inflation_radius(0.22)+车长(0.38) 的整块贴边区。
+# 取 0.35/0.45/0.60/0.80：0.35 是"刚出膨胀带"的最小值，0.60 用于退过一次
+# inflation_radius(0.22)+车长(0.38) 的整块贴边区；0.80 只在"前后被夹住、
+# 必须一次退过一个挡板宽度"时才会胜出（余隙降序排序，近的候选排在前面）。
 # 加了第三档只在 ESCAPE_STALL_ABORT 提前掐断的前提下才是"加速"：
 # 每个废候选最多 4s，12 个候选全废也只要 ~48s；不做提前掐断时
 # 12 个候选各等满 ESCAPE_TIMEOUT 反而会把单段拖到 2 分钟以上。
-ESCAPE_DISTANCES = (0.35, 0.45, 0.60)
+ESCAPE_DISTANCES = (0.35, 0.45, 0.60, 0.80)
 # 执行判据：TF 核对到的实际位移 >= 该值才算"脱困成功"（约等于 xy_goal_tolerance
 # 0.20 的一半——20cm 容差内短目标返回 SUCCEEDED 可能只走了几厘米）
 ESCAPE_MIN_MOVE = 0.10
@@ -204,6 +205,18 @@ ESCAPE_MAX_FAIL = 2
 # 这种"绕一圈出去"恰恰是被困时需要的，不应判死。0.10 -> 0.20 同步放宽。
 ESCAPE_DETOUR_RATIO = 3.0
 ESCAPE_DETOUR_SLACK = 0.20
+# ==================== 终点强制到达（兜底） ====================
+# 两次 goto_via(15) 都失败后启用：每轮"激光脱困 → 清图 → 短超时重发"。
+# 单轮超时 15s 是关键——默认 _goal_timeout(50s) 在已知到不了的点上纯属白等，
+# 3 分钟总限时下最多只等得起 3 轮。
+FORCE_ENDPOINT_ROUNDS = 3
+FORCE_ENDPOINT_ROUND_TIMEOUT = 15.0
+# 终点段兜底总预算：超过就认输，避免把最后的播报/停车时间也吃掉。
+FORCE_ENDPOINT_BUDGET = 60.0
+# 算作"到达终点"的半径，必须与 goto_via(15, arrive_dist=0.18) 一致；
+# 不要为了"看起来成功"放大它——放大会把车停在 9 号格框外还报到达。
+FORCE_ENDPOINT_ARRIVE = 0.18
+
 # 试规划判 blocked 时仍让 move_base 试一次的超时上限。
 # 试规划（NavfnROS/make_plan）只用来"提前判掉必死"，但起点本身贴在
 # 膨胀区、或目标格压边但局部规划能绕过去时它也会报无解；直接 return False
@@ -2031,7 +2044,7 @@ class NavigationDemo(object):
         return True
 
     @log_calls()
-    def goto_via(self, index, ignore_yaw=False, arrive_dist=0.18):
+    def goto_via(self, index, ignore_yaw=False, arrive_dist=0.18, timeout=None):
         """优先按"当前全局代价地图"判路，再决定直连还是走中转。
 
         ignore_yaw / arrive_dist 只透传给"去最终目标"的那一次 goto（终点、
@@ -2051,6 +2064,9 @@ class NavigationDemo(object):
 
         中转点(出口)失败时：取消目标、停车、记录位姿偏差，然后放弃这个目标。
         """
+        # timeout 只作用于"去最终目标"的那一次 goto；中转段仍用 _transit_timeout。
+        # 默认 None = 用 _goal_timeout(50s)，终点兜底会显式压到 15s。
+        gt = self.goal_timeout if timeout is None else float(timeout)
         target = GOALS[index]
         if index == 11 and self.template1_east_route:
             return self._goto_template1_second_detection(target)
@@ -2063,7 +2079,7 @@ class NavigationDemo(object):
             if state == 'ok':
                 rospy.loginfo('[Navi] goals[%s] 全局代价地图直连可解（%s，起点 %s）'
                               '→ 跳过中转点', index, info, src)
-                return self.goto(target, ignore_yaw=ignore_yaw,
+                return self.goto(target, timeout=gt, ignore_yaw=ignore_yaw,
                                  arrive_dist=arrive_dist)
             if state == 'blocked':
                 rospy.logwarn('[Navi] goals[%s] 全局代价地图直连无解（%s），'
@@ -2079,20 +2095,19 @@ class NavigationDemo(object):
                 rospy.logwarn('[Navi] goals[%s] 试规划无解且无中转配置，'
                               '仍交给 move_base 试一次（上限 %.0fs）',
                               index, BLOCKED_TRY_TIMEOUT)
-                return self.goto(target, timeout=min(self.goal_timeout,
-                                                     BLOCKED_TRY_TIMEOUT),
+                return self.goto(target, timeout=min(gt, BLOCKED_TRY_TIMEOUT),
                                  param_name='_goal_timeout',
                                  ignore_yaw=ignore_yaw, arrive_dist=arrive_dist)
             rospy.logwarn('[Navi] goals[%s] 试规划不可用（%s），直接发目标由 '
                           'move_base 尝试', index, info)
-            return self.goto(target, ignore_yaw=ignore_yaw,
+            return self.goto(target, timeout=gt, ignore_yaw=ignore_yaw,
                              arrive_dist=arrive_dist)
 
         waypoints = TRANSIT[index]
         if state == 'unavailable':
             # 服务不可用：退回旧的静态 /map 判据（临时挡板看不见，只能粗判）
             if not self._transit_needed(index):
-                return self.goto(target, ignore_yaw=ignore_yaw,
+                return self.goto(target, timeout=gt, ignore_yaw=ignore_yaw,
                              arrive_dist=arrive_dist)
             chain = waypoints
             rospy.logwarn('[Navi] goals[%s] 回退静态判据走中转（%d 段），'
@@ -2106,8 +2121,7 @@ class NavigationDemo(object):
                               '不通再确认挡板位置/换通道入口，或用 '
                               'route_check.py 复核中转点', index,
                               BLOCKED_TRY_TIMEOUT)
-                return self.goto(target, timeout=min(self.goal_timeout,
-                                                     BLOCKED_TRY_TIMEOUT),
+                return self.goto(target, timeout=min(gt, BLOCKED_TRY_TIMEOUT),
                                  param_name='_goal_timeout',
                                  ignore_yaw=ignore_yaw, arrive_dist=arrive_dist)
             if len(chain) < len(waypoints):
@@ -2139,7 +2153,8 @@ class NavigationDemo(object):
                 if state == 'blocked':
                     rospy.logwarn('[检测区] goals[%d] 中转后无可达落点：%s', index, info)
                     return False
-        return self.goto(target, ignore_yaw=ignore_yaw, arrive_dist=arrive_dist)
+        return self.goto(target, timeout=gt, ignore_yaw=ignore_yaw,
+                         arrive_dist=arrive_dist)
 
     def cancel(self):
         self.move_base.cancel_all_goals()
@@ -2164,6 +2179,71 @@ class NavigationDemo(object):
         rospy.loginfo('[清图] %s：已请求 /move_base/clear_costmaps', tag)
         rospy.sleep(0.4)
         return True
+
+    # ------------------- 终点强制到达 -------------------
+    def _force_reach_endpoint(self, index=15,
+                              max_rounds=FORCE_ENDPOINT_ROUNDS,
+                              arrive_dist=FORCE_ENDPOINT_ARRIVE,
+                              budget=FORCE_ENDPOINT_BUDGET):
+        """终点多轮兜底：激光脱困 → 清图 → 短超时重发，直到进 arrive_dist 圈。
+
+        与"连续发两次 goto_via"的区别：
+          1) 每轮先 _laser_escape()：终点失败的现场表现是"车贴墙 0.15m 余隙、
+             DWA 一条合法轨迹都出不来"，不先把车挪出内切区，重发多少次都一样；
+          2) 每轮清代价地图，丢掉贴板时留在局部图的激光残影；
+          3) 单轮超时压到 FORCE_ENDPOINT_ROUND_TIMEOUT(15s)，不再每轮吃满 50s；
+          4) 总预算 FORCE_ENDPOINT_BUDGET(60s)——3 分钟总限时，终点段不能无限试。
+        全程只用激光保护的受控运动，不做 _drive_for 盲推（触碰围挡即终止）。
+        """
+        begin = rospy.get_time()
+        no_move_rounds = 0
+
+        def _dist_now():
+            pose, _age, _src = self._current_pose(max_age=2.0)
+            if pose is None:
+                return None
+            return hypot(GOALS[index][0] - pose[0], GOALS[index][1] - pose[1])
+
+        for rnd in range(1, int(max_rounds) + 1):
+            dist = _dist_now()
+            if dist is not None and dist <= arrive_dist:
+                rospy.loginfo('[终点兜底] 第 %d 轮前已进圈：距终点 %.2fm <= %.2fm',
+                              rnd, dist, arrive_dist)
+                return True
+            if rospy.get_time() - begin >= budget:
+                rospy.logwarn('[终点兜底] 预算 %.0fs 用尽（第 %d 轮前），停止兜底；'
+                              '当前距终点 %s', budget, rnd,
+                              'n/a' if dist is None else '%.2fm' % dist)
+                return False
+
+            rospy.logwarn('[终点兜底] 第 %d/%d 轮：距终点 %s，先激光脱困 → 清图 → '
+                          '重发（单轮上限 %.0fs）', rnd, max_rounds,
+                          'n/a' if dist is None else '%.2fm' % dist,
+                          FORCE_ENDPOINT_ROUND_TIMEOUT)
+            moved = self._laser_escape('终点兜底第%d轮' % rnd)
+            if moved:
+                no_move_rounds = 0
+            else:
+                no_move_rounds += 1
+                if no_move_rounds >= 2:
+                    rospy.logerr('[终点兜底] 连续 %d 轮激光脱困都推不动，'
+                                 '四周没有可挪方向，放弃兜底', no_move_rounds)
+                    return False
+            self._clear_costmaps('终点兜底第%d轮' % rnd)
+            if self.goto_via(index, ignore_yaw=True, arrive_dist=arrive_dist,
+                             timeout=FORCE_ENDPOINT_ROUND_TIMEOUT):
+                rospy.loginfo('[终点兜底] 第 %d 轮重发成功', rnd)
+                return True
+            rospy.logwarn('[终点兜底] 第 %d 轮失败：距终点 %s', rnd,
+                          'n/a' if _dist_now() is None
+                          else '%.2fm' % _dist_now())
+
+        dist = _dist_now()
+        ok = dist is not None and dist <= arrive_dist
+        rospy.logwarn('[终点兜底] %d 轮结束：距终点 %s → %s', max_rounds,
+                      'n/a' if dist is None else '%.2fm' % dist,
+                      '算作到达' if ok else '仍未到达')
+        return ok
 
     def _detection_targets(self, center):
         """中心点 + 沿墙面左右各 DETECT_BACKUP_OFFSET 的备用观测点。
@@ -2460,16 +2540,20 @@ class NavigationDemo(object):
         # 终点免对朝向：直接开进 0.18m 圈就停，不再"到点再转一圈对 180°"。
         # 终点前那段通道很窄，转圈最容易用车角扫到围栏（触碰即终止）。
         if not self.goto_via(15, ignore_yaw=True, arrive_dist=0.18):
-            # 终点也死磕一次：清图 + 朝空旷侧慢挪后重发，不行才认输
-        # （终点已在上面 ignore_yaw=True 进 9 号格 0.18m 圈即停）
+            # 第二手：清图 + 朝空旷侧慢挪后重发
+            # （终点已在上面 ignore_yaw=True 进 9 号格 0.18m 圈即停）
             rospy.logwarn('第一次前往终点失败，清图 + 慢挪后重试一次')
             self._clear_costmaps('终点重试')
             self._nudge_to_free_side()
             if not self.goto_via(15, ignore_yaw=True, arrive_dist=0.18):
-                rospy.logerr('两次前往终点均失败，停止任务')
-                self.tts_client('前往终点失败')
-                self.stop_base()
-                return
+                # 第三手：多轮"激光脱困 → 清图 → 短超时重发"。只有它也失败才认输，
+                # 因为终点分是整场最后一块分，早放弃等于白跑。
+                rospy.logerr('两次前往终点均失败，转终点强制到达兜底')
+                if not self._force_reach_endpoint(15):
+                    rospy.logerr('终点强制到达兜底仍失败，停止任务')
+                    self.tts_client('前往终点失败')
+                    self.stop_base()
+                    return
 
         # 原来这里调 end1827()：_drive_for(0.7, vy=-0.379) 横移 +
         # _drive_for(1.2, vx=0.45) 前进，是依赖"车头朝 180°"的开环动作。
