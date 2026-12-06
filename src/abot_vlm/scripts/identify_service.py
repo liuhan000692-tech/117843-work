@@ -98,12 +98,23 @@ def imgmsg_to_cv2(img_msg):
 
 
 # 上传前的降采样与压缩档位。
-# 原图多为 1280x720，base64 后约 1MB，上传 + 推理要 15~25s；
-# 赛制是"20 秒无动作判停"，上一轮第 1 个检测点的识别停了 20.4s 已踩红线。
-# 缩到 640 宽 + JPEG quality 70 后体积约降到 1/4，实测能在 8s 内返回；
-# 线索牌是 20cm 高、印着两位数，640px 完全够认。
-MAX_IMAGE_WIDTH = 640
-JPEG_QUALITY = 70
+# 历史：原图 1280x720 + Q95 时 base64 约 1MB，上传 + 推理 15~25s；
+# 赛制是"20 秒无动作判停"，上一轮第 1 个检测点识别停了 20.4s 已踩红线，
+# 所以压到 640 宽 + Q70（体积 1/4，实测 8s 内返回）。
+#
+# 现在模型偶发返回"无"（能看到图但认不出内容），先把画质加回去：
+#   JPEG_QUALITY 70 -> 90：只影响压缩损失，体积 29KB -> 约 55~65KB，
+#     推理耗时 +0.5~1s，仍在 request_timeout(12s) 与 20s 红线之内。
+#   MAX_IMAGE_WIDTH 640 -> 1280：**注意这一项当前不会改变上传图**——
+#     encode_jpeg_base64 只在 width > max_width 时才缩放，而 usb_cam 现在
+#     发布的就是 640x480（track_tag/launch/usb_cam_with_calibration.launch），
+#     640 不大于 1280，等于原样上传。它只是把"上限"放开，等相机分辨率
+#     提到 1280x720 后才真正生效（改相机分辨率会同时影响
+#     track_tag/camera_calibration.yaml 的 640x480 内参，需重新标定）。
+#     想真提分辨率：usb_cam 的 image_width/height 改 1280/720，
+#     且 pixel_format 必须 yuyv -> mjpeg（yuyv 1280x720@30 超出 USB2 带宽）。
+MAX_IMAGE_WIDTH = 1280
+JPEG_QUALITY = 90
 
 
 def encode_jpeg_base64(cv_image, max_width=MAX_IMAGE_WIDTH, quality=JPEG_QUALITY):
@@ -150,12 +161,19 @@ class VisionService(object):
         # 1.6~3.1s，慢的时候 7.8s（云端排队/冷启动），8s 预算会随机踩线。
         # 12s + capture_timeout 3s = 最坏 15s，仍在裁判端"20 秒无动作判停"
         # 红线的安全范围内，比"8s 随机失败丢一个检测点"划算。
+        # 画质提到 Q90 后单次耗时约 +0.5~1s，12s 仍留得住；
+        # 若日志里开始出现"单次预算 12.0s 已用尽"，先查现场 WiFi，
+        # 再考虑降回 ~jpeg_quality:=80，不要直接抬 request_timeout
+        # （15s + 3s 捕获 = 18s，离 20s 红线只剩 2s）。
         self.timeout = rospy.get_param("~request_timeout", 12.0)
         # 2 -> 1：重试一次就让最坏耗时翻倍（2x10=20s）直接踩线。
         # 宁可返回"无"，由 LZR_run 继续往下跑，也不要卡住整车。
         self.api_retry = rospy.get_param("~api_retry", 1)
         self.capture_timeout = rospy.get_param("~capture_timeout", 3.0)
-        # 上传前的降采样/压缩档位，现场想更清晰可调 ~max_image_width:=800
+        # 上传前的降采样/压缩档位。默认已放到 1280/Q90；
+        # 若识别耗时顶到 10s 以上（handle() 里会告警），先降 ~jpeg_quality:=80。
+        # 注意 max_image_width 只在"源图宽度 > 该值"时才起作用，
+        # 相机仍出 640x480 时改它没有任何效果（见文件顶部 MAX_IMAGE_WIDTH 注释）。
         self.max_image_width = int(rospy.get_param("~max_image_width",
                                                    MAX_IMAGE_WIDTH))
         self.jpeg_quality = int(rospy.get_param("~jpeg_quality", JPEG_QUALITY))
